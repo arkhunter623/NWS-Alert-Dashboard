@@ -162,8 +162,10 @@ def run_xmpp():
             self.add_event_handler('session_start', self.on_start)
             self.add_event_handler('groupchat_message', self.on_message)
             self.add_event_handler('disconnected', self.on_disconnected)
-            self.add_event_handler('connection_failed', self.on_connection_failed)
             self.add_event_handler('failed_auth', self.on_failed_auth)
+            # NWWS-OI port 5222 uses STARTTLS (not Direct TLS); skip the Direct-TLS
+            # probe in slixmpp 1.10+ so we don't hit SSL WRONG_VERSION_NUMBER first.
+            self.enable_direct_tls = False
             # We rotate hosts ourselves on every drop — disable slixmpp's
             # built-in reconnect so the `disconnected` future actually resolves.
             self.auto_reconnect = False
@@ -203,13 +205,6 @@ def run_xmpp():
 
         def on_disconnected(self, _):
             config.set_source_status('nwws', connected=False)
-
-        def on_connection_failed(self, reason):
-            print(f'nwws: connection failed: {reason}', flush=True)
-            config.set_source_status('nwws', connected=False,
-                                     last_error=f'connection failed: {reason}')
-            if not self.disconnected.done():
-                self.disconnected.set_result(True)
 
         def on_failed_auth(self, _):
             print('nwws: AUTHENTICATION FAILED — check NWWS_USER/NWWS_PASS',
