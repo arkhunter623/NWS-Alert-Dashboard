@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import datetime
 import random
+import socket
 import sys
 import time
 
@@ -148,6 +149,7 @@ def run_xmpp():
     room     = config.env('NWWS_ROOM', f'nwws@conference.{NWWS_DOMAIN}')
     resource = config.env('NWWS_RESOURCE', 'nwws')
     log_only = config.env_bool('NWWS_LOG_ONLY', False)
+    connect_timeout = float(config.env('NWWS_CONNECT_TIMEOUT', '10'))
 
     class NWWSBot(slixmpp.ClientXMPP):
         def __init__(self):
@@ -160,11 +162,13 @@ def run_xmpp():
             self.add_event_handler('session_start', self.on_start)
             self.add_event_handler('groupchat_message', self.on_message)
             self.add_event_handler('disconnected', self.on_disconnected)
+            self.add_event_handler('connection_failed', self.on_connection_failed)
             self.add_event_handler('failed_auth', self.on_failed_auth)
             # We rotate hosts ourselves on every drop — disable slixmpp's
             # built-in reconnect so the `disconnected` future actually resolves.
             self.auto_reconnect = False
             self._stopping = False
+            self._joined = False
 
         async def on_start(self, _):
             self.send_presence()
@@ -173,6 +177,7 @@ def run_xmpp():
             try:
                 await self.plugin['xep_0045'].join_muc_wait(
                     room, nick, maxstanzas=0, timeout=30)
+                self._joined = True
                 print(f'nwws: joined {room} as {nick}', flush=True)
                 config.set_source_status('nwws', connected=True,
                                          last_error=None)
@@ -199,6 +204,13 @@ def run_xmpp():
         def on_disconnected(self, _):
             config.set_source_status('nwws', connected=False)
 
+        def on_connection_failed(self, reason):
+            print(f'nwws: connection failed: {reason}', flush=True)
+            config.set_source_status('nwws', connected=False,
+                                     last_error=f'connection failed: {reason}')
+            if not self.disconnected.done():
+                self.disconnected.set_result(True)
+
         def on_failed_auth(self, _):
             print('nwws: AUTHENTICATION FAILED — check NWWS_USER/NWWS_PASS',
                   flush=True)
@@ -207,18 +219,51 @@ def run_xmpp():
             self._stopping = True
             self.disconnect()
 
+    async def _drive_until_disconnect(bot, host):
+        bot.connect(host, 5222)
+        # Guard against a host that accepts TCP 5222 but stalls during XMPP/TLS setup
+        async def _handshake_watchdog():
+            await asyncio.sleep(max(connect_timeout * 4, 45))
+            if not bot._joined and not bot.disconnected.done():
+                print(f'nwws: {host}:5222 handshake timed out — rotating host',
+                      flush=True)
+                config.set_source_status('nwws', connected=False,
+                                         last_error=f'{host} handshake timeout')
+                bot.disconnect()
+                if not bot.disconnected.done():
+                    bot.disconnected.set_result(True)
+
+        watchdog = asyncio.ensure_future(_handshake_watchdog())
+        try:
+            await bot.disconnected
+        finally:
+            watchdog.cancel()
+
     backoff = 5
     server_idx = 0
     while True:
         host = servers[server_idx % len(servers)]
         server_idx += 1
         print(f'nwws: connecting to {host}:5222 ...', flush=True)
+        # Fast TCP pre-flight so a silently-dropping NWS site fails over in seconds
+        # instead of hanging inside slixmpp.
+        try:
+            with socket.create_connection((host, 5222), timeout=connect_timeout):
+                pass
+        except OSError as e:
+            print(f'nwws: {host}:5222 unreachable ({e}) — trying next host in {backoff}s',
+                  flush=True)
+            config.set_source_status('nwws', connected=False,
+                                     last_error=f'{host} unreachable')
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+            continue
+
         bot = NWWSBot()
         try:
             # slixmpp is asyncio-native (no .process()): schedule the connect,
             # then drive the loop until the connection drops.
-            bot.connect(host, 5222)
-            bot.loop.run_until_complete(bot.disconnected)
+            bot.loop.run_until_complete(_drive_until_disconnect(bot, host))
         except Exception as e:
             print(f'nwws: connection error: {e}', flush=True)
         finally:
@@ -236,6 +281,8 @@ def run_xmpp():
             time.sleep(3600)
             backoff = 5
             continue
+        if getattr(bot, '_joined', False):
+            backoff = 5
         print(f'nwws: disconnected — retrying other host in {backoff}s', flush=True)
         time.sleep(backoff)
         backoff = min(backoff * 2, 300)
