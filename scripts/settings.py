@@ -285,6 +285,8 @@ def get_all_settings(mask_secrets: bool = True) -> dict[str, dict]:
         return {}
 
     for r in rows:
+        if r['key'].startswith('_INTERNAL_'):
+            continue
         secret = bool(r['is_secret'] or r['key'] in SECRET_KEYS)
         plain = _decrypt(r['value'], target) if (r['is_secret'] or r['value'].startswith(_ENC_PREFIX)) else r['value']
         out[r['key']] = {

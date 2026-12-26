@@ -475,12 +475,110 @@ def test_mqtt_advanced_filtering_and_env_upgrade_preservation():
           and act_msgs[-1]['active_eees'] == ['FFW'], act_msgs[-1] if act_msgs else None)
 
 
+def test_monthly_rwt_to_rmt_promotion():
+    import datetime
+    from zoneinfo import ZoneInfo
+    print('Monthly RWT → RMT promotion: 1st RWT of month -> RMT, weeks 2-5 -> RWT, persists across restarts, month rollover & reset')
+    fresh_env()
+    settings.set_many({
+        'MQTT_ENABLED': 'true',
+        'MQTT_TOPIC': 'nws-alerts',
+        'MQTT_FILTER_MODE': 'min_priority_4',   # strict weather filter
+        'MQTT_PROMOTE_FIRST_RWT_TO_RMT': 'true',
+        'NOTIFY_EVENT_CODES': 'TOR SVR FFW',    # keep phones silent on RWT!
+        'SITE_TIMEZONE': 'America/Chicago',
+    })
+
+    cst = ZoneInfo('America/Chicago')
+    jan_wk1 = datetime.datetime(2027, 1, 6, 11, 15, tzinfo=cst).timestamp()
+    jan_wk2 = datetime.datetime(2027, 1, 13, 11, 15, tzinfo=cst).timestamp()
+    feb_wk1 = datetime.datetime(2027, 2, 3, 11, 15, tzinfo=cst).timestamp()
+
+    # 0. Synthetic dashboard test RWT (`is_test=1`) must NOT consume real monthly latch
+    _PUBLISHED.clear()
+    ing.ingest(IncomingAlert(
+        source='test', event_name='Required Weekly Test', eee='RWT',
+        issue_ts=jan_wk1 - 60, fips={'031055'}, expires_ts=jan_wk1 + 900,
+        is_test=True,
+    ))
+    check('dashboard synthetic test RWT did not consume monthly latch',
+          alertdb.get_rmt_latch_status()['month'] is None)
+
+    # 1. First real radio RWT of January -> imposed as RMT on MQTT!
+    _PUBLISHED.clear()
+    rwt1_id = ing.ingest(IncomingAlert(
+        source='radio', event_name='Required Weekly Test', eee='RWT',
+        issue_ts=jan_wk1, fips={'031055'}, expires_ts=jan_wk1 + 900,
+        raw_text='KOAX RWT week 1',
+    ))
+    al1 = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert']
+    check('1st RWT of Jan published to MQTT despite min_priority_4 weather filter', len(al1) == 1)
+    check('1st RWT of Jan imposed as eee="RMT" & "Required Monthly Test" with metadata',
+          al1[0]['eee'] == 'RMT'
+          and al1[0]['event_name'] == 'Required Monthly Test'
+          and al1[0]['original_eee'] == 'RWT'
+          and al1[0]['promoted_to_rmt'] is True, al1[0])
+    check('phone notifications stayed silent on RWT',
+          alertdb.get_alert(rwt1_id)['notified_at'] is None)
+    check('SQLite alert row marked promoted_rmt=1 and latch set to 2027-01',
+          alertdb.get_alert(rwt1_id)['promoted_rmt'] == 1
+          and alertdb.get_rmt_latch_status()['month'] == '2027-01')
+
+    # Follow-up audio_ready on the same alert keeps RMT identity consistently
+    _PUBLISHED.clear()
+    mqtt_pub.publish(alertdb.get_alert(rwt1_id), 'audio_ready')
+    aud_msg = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert'][0]
+    check('follow-up audio_ready on promoted alert preserves eee="RMT"',
+          aud_msg['eee'] == 'RMT' and aud_msg['promoted_to_rmt'] is True)
+
+    # 2. Simulate container restart (clear in-memory caches) -> 2nd RWT of January stays RWT!
+    settings.invalidate_cache()
+    _PUBLISHED.clear()
+    ing.ingest(IncomingAlert(
+        source='radio', event_name='Required Weekly Test', eee='RWT',
+        issue_ts=jan_wk2, fips={'031055'}, expires_ts=jan_wk2 + 900,
+        raw_text='KOAX RWT week 2',
+    ))
+    al2 = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert']
+    check('2nd RWT of Jan stays eee="RWT" (weekly check only, survives restart)',
+          len(al2) == 1 and al2[0]['eee'] == 'RWT'
+          and al2[0]['event_name'] == 'Required Weekly Test'
+          and al2[0]['promoted_to_rmt'] is False, al2[0])
+
+    # 3. Rollover into February -> 1st RWT of Feb promotes to RMT automatically!
+    _PUBLISHED.clear()
+    ing.ingest(IncomingAlert(
+        source='radio', event_name='Required Weekly Test', eee='RWT',
+        issue_ts=feb_wk1, fips={'031055'}, expires_ts=feb_wk1 + 900,
+        raw_text='KOAX RWT Feb week 1',
+    ))
+    al3 = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert']
+    check('1st RWT of Feb rolls over and promotes to eee="RMT"',
+          len(al3) == 1 and al3[0]['eee'] == 'RMT' and al3[0]['promoted_to_rmt'] is True
+          and alertdb.get_rmt_latch_status()['month'] == '2027-02')
+
+    # 4. Manual latch reset rearms current month
+    alertdb.reset_rmt_latch()
+    check('reset_rmt_latch() clears monthly latch',
+          alertdb.get_rmt_latch_status()['month'] is None)
+    _PUBLISHED.clear()
+    ing.ingest(IncomingAlert(
+        source='radio', event_name='Required Weekly Test', eee='RWT',
+        issue_ts=feb_wk1 + 604800, fips={'031055'}, expires_ts=feb_wk1 + 605700,
+        raw_text='KOAX RWT Feb week 2 after manual reset',
+    ))
+    al4 = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert']
+    check('after manual reset, next RWT promotes to RMT on demand',
+          len(al4) == 1 and al4[0]['eee'] == 'RMT')
+
+
 if __name__ == '__main__':
     try:
         test_nwws_and_cap_hazard_motion_parsers()
         test_offline_voice_phraseology_and_wyoming_stt()
         test_polygon_proximity_and_mqtt_lifecycle()
         test_mqtt_advanced_filtering_and_env_upgrade_preservation()
+        test_monthly_rwt_to_rmt_promotion()
     finally:
         for d in _TMP_DIRS:
             shutil.rmtree(d, ignore_errors=True)

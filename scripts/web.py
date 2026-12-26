@@ -1263,12 +1263,20 @@ def admin_page():
     )
 
 
+def _rmt_latch_payload() -> dict:
+    import mqtt_pub
+    st = alertdb.get_rmt_latch_status()
+    st['current_month'] = mqtt_pub.current_year_month()
+    return st
+
+
 @app.route('/api/admin/settings')
 @_require_admin
 def admin_get_settings():
     return jsonify({
         'settings': admin_schema.snapshot(),
         'oidc_redirect_uri': _oidc_redirect_uri(),
+        'rmt_latch': _rmt_latch_payload(),
     })
 
 
@@ -1354,6 +1362,13 @@ def admin_run_cleanup():
     alertdb.cleanup()
     auth.cleanup_auth()
     return jsonify({'ok': True})
+
+
+@app.route('/api/admin/actions/reset-rmt-latch', methods=['POST'])
+@_require_admin_csrf
+def admin_reset_rmt_latch():
+    alertdb.reset_rmt_latch()
+    return jsonify({'ok': True, 'rmt_latch': _rmt_latch_payload()})
 
 
 @app.route('/api/admin/dismissed')

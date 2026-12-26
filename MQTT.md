@@ -31,10 +31,13 @@ All MQTT settings can be edited **live without restarting the container** under 
 | `MQTT_TEST_TOPIC_MODE` | `normal` | Where dashboard `[TEST]` alerts go:<br>• `normal` — `{MQTT_TOPIC}/alert` with `is_test: 1` (default)<br>• `separate` — `{MQTT_TOPIC}/test` so dashboard tests never trigger live house flows<br>• `off` — do not publish test alerts to MQTT at all |
 | `MQTT_FILTER_MODE` | `all_nontest` | Independent MQTT event filter (under **Advanced Options**):<br>• `all_nontest` — All real alerts, excluding routine `RWT`/`RMT`/`NPT` tests *(Default)*<br>• `all` — Every ingested alert including routine broadcast tests<br>• `follow_notify` — Match the Notifications tab allowlist (`NOTIFY_EVENT_CODES`)<br>• `min_priority_3` — Moderate & above (Priority ≥ 3)<br>• `min_priority_4` — High & above (Priority ≥ 4)<br>• `min_priority_5` — Critical only (Priority 5)<br>• `custom` — Custom per-event allowlist in `MQTT_EVENT_CODES` |
 | `MQTT_EVENT_CODES` | *(blank)* | Space-separated 3-letter event codes allowed on MQTT when `MQTT_FILTER_MODE=custom`. |
+| `MQTT_PUBLISH_RWT` | `false` | Allow real NWS `RWT` / `RMT` broadcast tests onto MQTT even when `MQTT_FILTER_MODE` excludes routine tests (phones/ntfy stay silent). |
+| `MQTT_PROMOTE_FIRST_RWT_TO_RMT` | `false` | Automatically impose the **1st real NWS `RWT` of each local calendar month** (`SITE_TIMEZONE` / `TZ`) as **`eee: "RMT"` (`"Required Monthly Test"`)** over MQTT so Node-RED can run monthly sounding-device / fire-alarm checks, while weeks 2–5 stay `eee: "RWT"` for weekly checks. Remembered across container restarts. |
 | `MQTT_PUBLISH_UPDATES` | `true` | Publish in-place merges/revisions (`kind: "update"`) to `{MQTT_TOPIC}/alert` (life-safety escalations still publish even when `false`). |
 | `MQTT_PUBLISH_AUDIO_READY` | `true` | Publish `kind: "audio_ready"` when a NOAA Weather Radio `.wav` finishes recording. |
 | `MQTT_PUBLISH_CLEAR` | `true` | Publish end-of-alert `cancelled` / `expired` messages to `{MQTT_TOPIC}/clear`. |
 | `MQTT_PUBLISH_STATUS` | `true` | Publish retained heartbeat & source health to `{MQTT_TOPIC}/status`. |
+| `SITE_TIMEZONE` | *(blank → `TZ` → host local time)* | IANA timezone (e.g. `America/Chicago`) used to decide which calendar month an `RWT` belongs to for monthly `RMT` promotion. Lives under **Admin → General & UI**. |
 | `PUBLIC_BASE_URL` | *(blank)* | Optional external base URL (e.g. `https://nwsalerts.example.com`). When set, `map_url` and `audio_url` become full clickable/playable URLs; otherwise they emit relative paths (`/maps/...`, `/audio/...`). |
 
 ---
@@ -105,6 +108,8 @@ During severe weather, internet connections can fail while VHF NOAA Weather Radi
   "id": "1798245165-47d5c897",
   "kind": "new",
   "eee": "TOR",
+  "original_eee": "TOR",
+  "promoted_to_rmt": false,
   "event_name": "Tornado Warning",
   "priority": 5,
   "severity": "Extreme",
@@ -171,8 +176,10 @@ During severe weather, internet connections can fail while VHF NOAA Weather Radi
 |---|---|---|---|
 | `id` | `string` | No | Canonical dashboard alert ID (stable across merges from radio, NWWS, and API). |
 | `kind` | `string` | No | `"new"` \| `"update"` \| `"audio_ready"` (on `/alert`), `"active"` (inside `/active.alerts[]`), `"clear"` (on `/clear`). |
-| `eee` | `string` | Yes | 3-letter SAME / pseudo-EEE event code (`"TOR"`, `"SVR"`, `"FFW"`, `"WSW"`, `"EHW"`, etc. — see `EVENTS.md`). |
-| `event_name` | `string` | No | Human-readable NWS event title (`"Tornado Warning"`). |
+| `eee` | `string` | Yes | 3-letter SAME / pseudo-EEE event code (`"TOR"`, `"SVR"`, `"FFW"`, `"WSW"`, `"RWT"`, `"RMT"`, etc. — see `EVENTS.md`). When monthly promotion fires, this is imposed as `"RMT"`. |
+| `original_eee` | `string` | Yes | Original unpromoted event code (`"RWT"` when promoted to `"RMT"`, otherwise identical to `eee`). |
+| `promoted_to_rmt` | `boolean` | No | `true` when this alert was the 1st real `RWT` of the local calendar month and promoted to `"RMT"` via `MQTT_PROMOTE_FIRST_RWT_TO_RMT`. |
+| `event_name` | `string` | No | Human-readable NWS event title (`"Tornado Warning"`, or `"Required Monthly Test"` when promoted). |
 | `priority` | `number` (int) | No | Configured priority `1–5` (`5` = Critical, `4` = High, `3` = Moderate, `2` = Low). |
 | `severity` | `string` | Yes | NWS CAP severity: `"Extreme"`, `"Severe"`, `"Moderate"`, `"Minor"`, or `null` (radio-only). |
 | `vtec_key` | `string` | Yes | Deduplication VTEC series key (`"KDTX.TO.W.0017.2026"`), or `null` for non-VTEC / radio-only alerts. |
@@ -310,6 +317,16 @@ Contains the full alert object (`kind: "clear"`) **plus** four lifecycle summary
 }
 ```
 
+`sources.radio.frequency_mhz` is a **string** (or `null` if unknown). `api.online` is `true` when the last successful NOAA API poll was under 10 minutes ago.
+
+**Offline (Last Will) payload** — set by the broker if the dashboard disconnects unexpectedly. It contains **only** two keys (no `active_count`, no `sources`):
+
+```json
+{ "status": "offline", "updated": 1798245100.0 }
+```
+
+> **Note:** `updated` in the LWT is the time the MQTT connection was *opened*, not the time it dropped. Always check `msg.payload.status` before reading `msg.payload.sources`.
+
 ---
 
 ## 8. Node-RED Smart-Home Cookbook
@@ -324,6 +341,15 @@ Subscribe an `mqtt in` node to **`nws-alerts/active`** → connect directly to a
 - `<= 3` → Watch / Advisory → yellow or blue
 
 Because `nws-alerts/active` is retained and re-publishes automatically when the last alert expires, your LEDs always stay in sync—even across Node-RED restarts!
+
+> [!NOTE]
+> If `MQTT_PUBLISH_RWT` or `MQTT_PROMOTE_FIRST_RWT_TO_RMT` is enabled (or `MQTT_FILTER_MODE=all`), a real weekly/monthly test (`RWT`/`RMT`, priority 3, ~15 min long) **also appears in `nws-alerts/active`** while it is active, and emits a `nws-alerts/clear` (`clear_reason: "expired"`) when it ends. To keep LEDs from turning yellow every Wednesday, check `msg.payload.active_eees` in a Function node, or filter the `alerts` array:
+>
+> ```javascript
+> const real = msg.payload.alerts.filter(a => !['RWT','RMT','NPT','DMO'].includes(a.original_eee));
+> msg.payload.max_priority = real.reduce((m, a) => Math.max(m, a.priority || 0), 0);
+> return msg;
+> ```
 
 ### Recipe 2: Two-Tier Proximity Response (County vs. Direct Hit on House)
 In a **Function** node wired to **`nws-alerts/alert`**:
@@ -401,9 +427,38 @@ If a Severe Thunderstorm Warning and a Tornado Warning overlap, you don't want t
 
 ```javascript
 // Fires whenever an individual warning is cancelled by NWS or expires
+if (['RWT','RMT'].includes(msg.payload.original_eee)) return null; // ignore weekly/monthly test endings
 if (msg.payload.all_clear === true) {
     // Zero active warnings remain — safe to restore normal house state!
     return { payload: 'restore_normal_mode', cleared_event: msg.payload.event_name };
 }
 return null;
 ```
+
+### Recipe 6: Automated Weekly (`RWT`) & Monthly (`RMT`) Homelab / Sounding-Device Checks
+NWS Weather Forecast Offices broadcast a `Required Weekly Test` (`RWT`) every Wednesday between 11 AM and Noon (and automatically postpone it if real severe weather threatens—making it a natural, fair-weather homelab test clock!), while never originating broadcast `RMT`s on NOAA Weather Radio.
+
+1. In **`/admin` → Integrations (MQTT) → Advanced Options**, enable:
+   - **Publish Weekly/Monthly Broadcast Tests (`RWT` / `RMT`) to MQTT** (`MQTT_PUBLISH_RWT`)
+   - **Impose 1st `RWT` of Each Month as `RMT` Over MQTT** (`MQTT_PROMOTE_FIRST_RWT_TO_RMT`)
+2. Wire `nws-alerts/alert` into a **Function** (or `switch`) node:
+
+```javascript
+const a = msg.payload;
+if (a.kind !== 'new') return null;   // trigger once per test broadcast (ignore audio_ready/update)
+// a.is_test === 1 means it came from the dashboard "Send test alert" button;
+// a.promoted_to_rmt === true means a real over-the-air RWT was promoted.
+
+if (a.eee === 'RMT') {
+    // Output 1: 1st Wednesday of the month (promoted from RWT → RMT, or manual RMT test)
+    // Run full monthly checks: fire-alarm / siren sounders, strobes, UPS self-test!
+    return [msg, null];
+}
+if (a.eee === 'RWT') {
+    // Output 2: Weeks 2–5 of the month
+    // Run quiet weekly homelab pipeline & sensor health check!
+    return [null, msg];
+}
+return null;
+```
+*(Need to re-test your monthly flow mid-month? Either send a `RMT` test from **Send test alert**, or click **Reset Monthly RMT Latch** under **Admin → Integrations (MQTT) → Advanced Options** so the next over-the-air `RWT` promotes again.)*

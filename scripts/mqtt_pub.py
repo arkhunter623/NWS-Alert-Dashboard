@@ -18,12 +18,14 @@ Backwards compatibility guarantee:
   `fips`/`ugc` arrays), and topic structure is strictly preserved; all Phase 5
   enrichments are purely additive. See `MQTT.md` for full schema & Node-RED recipes.
 """
+import datetime
 import json
 import os
 import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts as alertdb
@@ -41,6 +43,35 @@ _LEGACY_FIELDS = (
 _last_active_sig = None
 _last_status_ts = 0.0
 _STATUS_HEARTBEAT_SECS = 60.0
+
+
+def current_year_month(ts: Optional[float] = None) -> str:
+    """Local `YYYY-MM` string using `SITE_TIMEZONE`, `TZ`, or host local timezone."""
+    epoch = time.time() if ts is None else float(ts)
+    tz_name = (config.env('SITE_TIMEZONE', '').strip()
+               or os.environ.get('TZ', '').strip())
+    if tz_name:
+        try:
+            return datetime.datetime.fromtimestamp(epoch, ZoneInfo(tz_name)).strftime('%Y-%m')
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    return datetime.datetime.fromtimestamp(epoch).astimezone().strftime('%Y-%m')
+
+
+def _maybe_claim_rmt_promotion(row: dict):
+    """Evaluate and atomically claim monthly RWT → RMT promotion on new alert arrival."""
+    if row.get('promoted_rmt') or row.get('is_test'):
+        return
+    eee = (row.get('eee') or '').strip()
+    ym = current_year_month(row.get('alert_time') or time.time())
+    if eee == 'RMT':
+        alertdb.record_real_rmt_month(ym, alert_id=row.get('id') or '')
+        return
+    if eee == 'RWT' and config.env_bool('MQTT_PROMOTE_FIRST_RWT_TO_RMT', False) and row.get('id'):
+        if alertdb.claim_monthly_rmt_promotion(row['id'], ym):
+            row['promoted_rmt'] = 1
+            print(f"mqtt: promoted first RWT of {ym} ({row['id']}) → RMT over MQTT",
+                  flush=True)
 
 
 def _public_url(rel_path: Optional[str]) -> Optional[str]:
@@ -98,7 +129,10 @@ def _resolve_motion(row: dict) -> Optional[dict[str, Any]]:
 
 def _row_payload(row: dict, kind: str,
                  home: Optional[tuple[float, float]] = None) -> dict[str, Any]:
-    # 1. Legacy fields (100% preserved)
+    is_promoted = bool(row.get('promoted_rmt'))
+    orig_eee = row.get('eee')
+
+    # 1. Legacy fields (100% preserved; RWT→RMT promotion imposes RMT when active)
     out: dict[str, Any] = {k: row.get(k) for k in _LEGACY_FIELDS}
     for k in ('sources', 'fips', 'ugc'):
         if isinstance(out.get(k), str):
@@ -106,6 +140,11 @@ def _row_payload(row: dict, kind: str,
                 out[k] = json.loads(out[k])
             except ValueError:
                 pass
+    if is_promoted:
+        out['eee'] = 'RMT'
+        out['event_name'] = 'Required Monthly Test'
+    out['original_eee'] = orig_eee
+    out['promoted_to_rmt'] = is_promoted
     out['is_test'] = int(bool(row.get('is_test')))
     out['kind'] = kind
     out['has_geometry'] = bool(row.get('geometry'))
@@ -286,6 +325,14 @@ def should_publish_row(row: dict) -> bool:
     prio = int(row.get('priority') or 0)
     mode = config.env('MQTT_FILTER_MODE', 'all_nontest').strip().lower()
 
+    # Dedicated weekly/monthly homelab test override: allows real RWT/RMT broadcasts
+    # onto MQTT even when weather filter mode excludes routine tests or low priorities.
+    if eee in ('RWT', 'RMT') and (
+        config.env_bool('MQTT_PUBLISH_RWT', False)
+        or config.env_bool('MQTT_PROMOTE_FIRST_RWT_TO_RMT', False)
+    ):
+        return True
+
     if mode == 'all':
         return True
     if mode == 'follow_notify':
@@ -462,11 +509,13 @@ def publish(row: dict, kind: str):
     if dest_topic is None:
         return
 
-    if kind == 'new' and not row.get('is_test') and row.get('id'):
-        try:
-            alertdb.mark_mqtt_notified(row['id'])
-        except Exception:
-            pass
+    if kind == 'new':
+        _maybe_claim_rmt_promotion(row)
+        if not row.get('is_test') and row.get('id'):
+            try:
+                alertdb.mark_mqtt_notified(row['id'])
+            except Exception:
+                pass
 
     now = time.time()
     home = haz_mod.get_home_coords()

@@ -75,10 +75,14 @@ function srcBadges(a) {
     .map(([s, ts]) => [s, Number(ts)])
     .sort((x, y) => x[1] - y[1]);
   if (a.is_test) srcs.push(['test', null]);
-  const lbl = {radio: 'RADIO', nwws: 'NWWS', api: 'API', test: 'TEST'};
+  if (a.promoted_rmt) srcs.push(['rmt', null]);
+  const lbl = {radio: 'RADIO', nwws: 'NWWS', api: 'API', test: 'TEST', rmt: 'MQTT → RMT'};
   return srcs.map(([s, ts]) => {
-    const tip = ts ? ` title="received ${esc(fmtRecvTime(ts))}"` : '';
-    return `<span class="src-badge src-${esc(s)}"${tip}>${lbl[s] || esc(s).toUpperCase()}</span>`;
+    const cls = s === 'rmt' ? 'test' : s;
+    const tip = s === 'rmt'
+      ? ' title="1st RWT of month — imposed as RMT over MQTT"'
+      : (ts ? ` title="received ${esc(fmtRecvTime(ts))}"` : '');
+    return `<span class="src-badge src-${esc(cls)}"${tip}>${lbl[s] || esc(s).toUpperCase()}</span>`;
   }).join('');
 }
 

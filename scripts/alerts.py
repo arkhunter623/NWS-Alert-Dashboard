@@ -51,6 +51,7 @@ _MIGRATION_COLUMNS = [
     ('is_escalation', 'INTEGER DEFAULT 0'), # 1 if alert escalated (PDS/Emergency/Observed TOR)
     ('mqtt_notified', 'INTEGER DEFAULT 0'), # 1 if published to MQTT as a new alert
     ('mqtt_cleared', 'INTEGER DEFAULT 0'),  # 1 once /clear lifecycle event was emitted
+    ('promoted_rmt', 'INTEGER DEFAULT 0'),  # 1 if 1st RWT of month was promoted to RMT on MQTT
 ]
 
 
@@ -279,6 +280,140 @@ def mark_mqtt_notified(alert_id: str):
     with _conn() as c:
         c.execute('UPDATE alerts SET mqtt_notified = 1 WHERE id = ?', (alert_id,))
         c.commit()
+
+
+_RMT_MONTH_KEY = '_INTERNAL_LAST_RMT_MONTH'
+_RMT_ALERT_KEY = '_INTERNAL_LAST_RMT_ALERT_ID'
+_RMT_TS_KEY    = '_INTERNAL_LAST_RMT_TS'
+
+
+def get_rmt_latch_status() -> dict:
+    """Return `{month, alert_id, promoted_at}` for the monthly RWT→RMT latch."""
+    init_db()
+    import settings as _settings
+    _settings.init_settings()
+    out = {'month': None, 'alert_id': None, 'promoted_at': None}
+    with _conn() as c:
+        rows = c.execute(
+            'SELECT key, value FROM settings WHERE key IN (?, ?, ?)',
+            (_RMT_MONTH_KEY, _RMT_ALERT_KEY, _RMT_TS_KEY)
+        ).fetchall()
+    for r in rows:
+        if r['key'] == _RMT_MONTH_KEY and r['value']:
+            out['month'] = r['value']
+        elif r['key'] == _RMT_ALERT_KEY and r['value']:
+            out['alert_id'] = r['value']
+        elif r['key'] == _RMT_TS_KEY and r['value']:
+            try:
+                out['promoted_at'] = float(r['value'])
+            except ValueError:
+                pass
+    return out
+
+
+def reset_rmt_latch():
+    """Clear the monthly RWT→RMT latch so the next real RWT promotes to RMT."""
+    init_db()
+    import settings as _settings
+    _settings.init_settings()
+    with _conn() as c:
+        c.execute(
+            'DELETE FROM settings WHERE key IN (?, ?, ?)',
+            (_RMT_MONTH_KEY, _RMT_ALERT_KEY, _RMT_TS_KEY)
+        )
+        c.commit()
+    _settings._touch_signal()
+    _settings.invalidate_cache()
+
+
+def record_real_rmt_month(year_month: str, alert_id: str = ''):
+    """If a genuine RMT arrives first in `year_month`, satisfy the monthly latch."""
+    if not year_month:
+        return
+    init_db()
+    import settings as _settings
+    _settings.init_settings()
+    now = time.time()
+    conn = transaction()
+    try:
+        row = conn.execute(
+            'SELECT value FROM settings WHERE key = ?', (_RMT_MONTH_KEY,)
+        ).fetchone()
+        if not row or row['value'] < year_month:
+            for k, v in ((_RMT_MONTH_KEY, year_month),
+                         (_RMT_ALERT_KEY, alert_id or 'native-rmt'),
+                         (_RMT_TS_KEY, str(now))):
+                conn.execute('''
+                    INSERT INTO settings (key, value, is_secret, updated_at)
+                    VALUES (?, ?, 0, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                ''', (k, v, now))
+        conn.commit()
+    finally:
+        conn.close()
+    _settings._touch_signal()
+    _settings.invalidate_cache()
+
+
+def claim_monthly_rmt_promotion(alert_id: str, year_month: str) -> bool:
+    """Atomically promote the first real RWT of `year_month` to RMT.
+
+    Idempotent for the promoted `alert_id` across merges, audio_ready, and /clear,
+    persisted in SQLite so container restarts mid-month never double-fire monthly
+    sounding-device tests. Synthetic dashboard test alerts (`is_test=1`) never
+    consume the real monthly calendar latch.
+    """
+    if not alert_id or not year_month:
+        return False
+    init_db()
+    import settings as _settings
+    _settings.init_settings()
+    now = time.time()
+    promoted = False
+    newly_claimed = False
+    conn = transaction()
+    try:
+        arow = conn.execute(
+            'SELECT id, eee, is_test, promoted_rmt FROM alerts WHERE id = ?',
+            (alert_id,)
+        ).fetchone()
+        if not arow:
+            conn.rollback()
+            return False
+        if arow['promoted_rmt']:
+            conn.commit()
+            return True
+        if arow['is_test'] or arow['eee'] != 'RWT':
+            conn.commit()
+            return False
+
+        srow = conn.execute(
+            'SELECT value FROM settings WHERE key = ?', (_RMT_MONTH_KEY,)
+        ).fetchone()
+        if srow and srow['value'] >= year_month:
+            conn.commit()
+            return False
+
+        conn.execute('UPDATE alerts SET promoted_rmt = 1 WHERE id = ?', (alert_id,))
+        for k, v in ((_RMT_MONTH_KEY, year_month),
+                     (_RMT_ALERT_KEY, alert_id),
+                     (_RMT_TS_KEY, str(now))):
+            conn.execute('''
+                INSERT INTO settings (key, value, is_secret, updated_at)
+                VALUES (?, ?, 0, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            ''', (k, v, now))
+        conn.commit()
+        promoted = True
+        newly_claimed = True
+    finally:
+        conn.close()
+
+    if newly_claimed:
+        _settings._touch_signal()
+        _settings.invalidate_cache()
+        _signal()
+    return promoted
 
 
 def claim_mqtt_clear(alert_id: str) -> bool:

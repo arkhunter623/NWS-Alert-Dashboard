@@ -53,7 +53,8 @@ const FIELD_GROUPS = {
        'high-contrast': 'High Contrast (ADA / WCAG AAA)',
      }},
     {key: 'LOCATION',           label: 'Home Coordinates (lat,lon)', hint: 'e.g. 42.48,-83.15 — used by autosetup & map home pin'},
-    {key: 'DEDUP_WINDOW_SECS', label: 'Cross-Source Dedup Window (s)', hint: 'Seconds within which radio/NWWS/API match heuristically'},
+    {key: 'SITE_TIMEZONE',      label: 'Local Timezone (IANA)', hint: 'e.g. America/Chicago — used for monthly RWT→RMT rollover; blank uses container TZ'},
+    {key: 'DEDUP_WINDOW_SECS',  label: 'Cross-Source Dedup Window (s)', hint: 'Seconds within which radio/NWWS/API match heuristically'},
     {key: 'WEB_PUSH_ENABLED',  label: 'Enable Browser Web Push UI'},
     {key: 'PUSH_VAPID_EMAIL',  label: 'Web Push VAPID Contact Email'},
   ],
@@ -176,6 +177,10 @@ const FIELD_GROUPS = {
        separate: 'separate — isolate on {topic}/test',
        off:      'off — never publish dashboard tests to MQTT',
      }},
+    {key: 'MQTT_PUBLISH_RWT',               label: 'Publish Weekly/Monthly Broadcast Tests (RWT / RMT) to MQTT',
+     hint: 'Lets real NWS weekly tests trigger Node-RED weekly homelab checks while phones stay silent'},
+    {key: 'MQTT_PROMOTE_FIRST_RWT_TO_RMT',  label: 'Impose 1st RWT of Each Month as RMT Over MQTT',
+     hint: 'Promotes the first real RWT of each calendar month to eee="RMT" for monthly sounder/fire-alarm checks'},
     {key: 'MQTT_PUBLISH_UPDATES',     label: 'Publish In-Place Alert Updates & Merges (/alert)'},
     {key: 'MQTT_PUBLISH_AUDIO_READY', label: 'Publish Radio Broadcast WAV Ready Events (audio_ready)'},
     {key: 'MQTT_PUBLISH_CLEAR',       label: 'Publish End-of-Alert Cancelled / Expired Events (/clear)'},
@@ -517,6 +522,40 @@ function _collectMqttCustomUpdates() {
   return {MQTT_EVENT_CODES: codes.join(' ')};
 }
 
+function renderRmtLatch(latch) {
+  const el = document.getElementById('rmt-latch-info');
+  if (!el || !latch) return;
+  const cur = latch.current_month || '';
+  if (latch.month && latch.month === cur) {
+    const when = latch.promoted_at ? ` on ${new Date(latch.promoted_at * 1000).toLocaleString()}` : '';
+    el.innerHTML = `Monthly RMT latch (<strong>${esc(cur)}</strong>): <strong style="color:var(--src-api)">Fired${esc(when)}</strong> — remaining RWTs this month stay <code>RWT</code>.`;
+  } else {
+    const prev = latch.month ? ` (last fired ${esc(latch.month)})` : '';
+    el.innerHTML = `Monthly RMT latch (<strong>${esc(cur)}</strong>): <strong style="color:var(--src-test)">Armed</strong> — the next real NWS <code>RWT</code> will be imposed as <code>RMT</code>${prev}.`;
+  }
+}
+
+async function resetRmtLatch(btn) {
+  if (!confirm('Reset the monthly RMT latch so the next real NWS RWT promotes to RMT over MQTT?')) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch(APP_BASE + '/api/admin/actions/reset-rmt-latch', {
+      method: 'POST', headers: _headers(), body: '{}',
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      renderRmtLatch(data.rmt_latch);
+      setStatus('Monthly RMT latch reset — next RWT will promote to RMT ✓', 'ok');
+    } else {
+      setStatus('Failed to reset monthly RMT latch.', 'err');
+    }
+  } catch (_) {
+    setStatus('Network error resetting latch.', 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ── Load / Save / Reset Settings ─────────────────────────────────────────────
 
 async function loadSettings() {
@@ -530,6 +569,7 @@ async function loadSettings() {
     _clearSecrets.clear();
     const cbUrl = document.getElementById('oidc-callback-url');
     if (cbUrl) cbUrl.textContent = data.oidc_redirect_uri || ADMIN_CFG.oidcRedirectUri || '';
+    renderRmtLatch(data.rmt_latch);
     renderAllFieldGrids();
     setStatus('Settings loaded.', '');
   } catch (e) {
