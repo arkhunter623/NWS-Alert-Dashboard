@@ -21,13 +21,15 @@ Replay mode (no XMPP, same code path — for testing):
 import argparse
 import asyncio
 import datetime
+import os
 import random
 import socket
 import sys
 import time
 
-sys.path.insert(0, '/app/scripts')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import hazards
 import nwws_parse
 from ingest import IncomingAlert, ingest
 
@@ -89,6 +91,9 @@ def handle_product(attrs: dict, raw_text: str, log_only: bool = False) -> int:
                 continue
 
         purge_ts = nwws_parse.purge_to_ts(seg['purge'], issue_ts)
+        seg_hazards = hazards.parse_nwws_hazards(seg['text'])
+        seg_motion = hazards.parse_nwws_motion(seg['text'])
+        seg_geom = nwws_parse.parse_latlon(seg['text']) or geometry
         vtecs = seg['vtec'] or [None]
         for vtec in vtecs:
             if vtec:
@@ -118,8 +123,10 @@ def handle_product(attrs: dict, raw_text: str, log_only: bool = False) -> int:
                 ugc=seg['ugc'],
                 expires_ts=expires_ts,
                 raw_text=text,
-                geometry=geometry,
+                geometry=seg_geom,
                 onset_ts=(vtec or {}).get('begin_ts'),
+                hazards=seg_hazards,
+                storm_motion=seg_motion,
             )
             if log_only:
                 print(f'nwws[log-only]: would ingest {event_name} '
@@ -149,7 +156,7 @@ def run_xmpp():
     room     = config.env('NWWS_ROOM', f'nwws@conference.{NWWS_DOMAIN}')
     resource = config.env('NWWS_RESOURCE', 'nwws')
     log_only = config.env_bool('NWWS_LOG_ONLY', False)
-    connect_timeout = float(config.env('NWWS_CONNECT_TIMEOUT', '10'))
+    connect_timeout = config.env_float('NWWS_CONNECT_TIMEOUT', 10.0)
 
     class NWWSBot(slixmpp.ClientXMPP):
         def __init__(self):
@@ -224,7 +231,9 @@ def run_xmpp():
                       flush=True)
                 config.set_source_status('nwws', connected=False,
                                          last_error=f'{host} handshake timeout')
-                bot.disconnect()
+                res = bot.disconnect()
+                if asyncio.iscoroutine(res):
+                    await res
                 if not bot.disconnected.done():
                     bot.disconnected.set_result(True)
 

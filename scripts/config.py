@@ -56,33 +56,43 @@ def warn_old_vars():
 
 
 def env(name, default=''):
+    """Lookup setting with precedence: SQLite settings → os.environ → default."""
+    try:
+        import settings as _settings
+        override = _settings.get_override(name)
+        if override is not None:
+            return override
+    except Exception:
+        pass
     return os.environ.get(name, default)
 
 
 def env_int(name, default):
     try:
-        return int(os.environ.get(name, '') or default)
-    except ValueError:
+        val = str(env(name, '')).strip()
+        return int(val) if val != '' else default
+    except (ValueError, TypeError):
         return default
 
 
 def env_float(name, default):
     try:
-        return float(os.environ.get(name, '') or default)
-    except ValueError:
+        val = str(env(name, '')).strip()
+        return float(val) if val != '' else default
+    except (ValueError, TypeError):
         return default
 
 
 def env_bool(name, default=False):
-    v = os.environ.get(name, '').strip().lower()
+    v = str(env(name, '')).strip().lower()
     if not v:
         return default
     return v in ('1', 'true', 'yes', 'on')
 
 
 def env_list(name, default=''):
-    """Space-separated list env var → list of strings."""
-    return os.environ.get(name, default).split()
+    """Space-separated list setting → list of strings."""
+    return str(env(name, default)).split()
 
 
 # ── Event code tables ─────────────────────────────────────────────────────────
@@ -394,10 +404,22 @@ def normalize_same(code: str):
 
 # ── Notification priority routing (EEE → priority, topic) ────────────────────
 
+_DEFAULT_PRIORITY_CODES = {
+    5: 'TOR EVI FFW EAN NUW',
+    4: ('BZW EQW EVA EWW FRW SPW SVR TOA WSW HWW LEW RHW FLW CEM LAE CHW HMW '
+        'BHW EHW ECW WCW RFW HZW ISW LKW XHW HFW GLW SRW SEW SUW AFW UPW TYW BLU'),
+    3: ('ADR BWW CDW CWW DBA DBW DEW FCW FSW FZW IFW LSW NIC POS SPS SSW SVA '
+        'SVS TOE TRA WFA WSA SQW EHA HTY ECA WCY WCA WWY WIY FGY FRY FZA HZA '
+        'FWA DUY AQA SMY DUW CFY CFS LFW LFA LFY LFS HYY BZA LKA LKY ZRY ZFY '
+        'CWY XHA TSY SUY RPS BHS ASY AFY LWY BSY GLA SRA HFA SEA SCY SIY RBY '
+        'SWY BWY UPY UPA LOY MFY MWS TYA TYS'),
+}
+
+
 def priority_for_eee(eee: str):
     """Returns (priority 1-5, ntfy topic). Mirrors the old notify.py logic."""
     for p in (5, 4, 3):
-        if eee and eee in env(f'NOTIFY_PRIORITY_{p}_CODES').split():
+        if eee and eee in env(f'NOTIFY_PRIORITY_{p}_CODES', _DEFAULT_PRIORITY_CODES[p]).split():
             topic = env(f'NTFY_PRIORITY_{p}_TOPIC', env('NTFY_TOPIC_DEFAULT', 'nws'))
             return p, topic
     return env_int('NTFY_PRIORITY_DEFAULT', 3), env('NTFY_TOPIC_DEFAULT', 'nws')

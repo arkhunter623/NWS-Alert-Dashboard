@@ -16,10 +16,11 @@ Two configuration paths, usable together:
 
 If neither is configured, notifications are logged and dropped.
 """
+import os
 import sys
 from urllib.parse import quote, urlparse
 
-sys.path.insert(0, '/app/scripts')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import env
 
 # ntfy priority ints → Apprise ntfy priority names

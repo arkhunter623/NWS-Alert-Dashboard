@@ -75,7 +75,9 @@ RUN pip install --no-cache-dir \
     apprise \
     slixmpp \
     pillow \
-    paho-mqtt
+    paho-mqtt \
+    argon2-cffi \
+    Authlib
 
 # Vendor Leaflet so the frontend works without internet
 RUN mkdir -p /app/scripts/static/leaflet \

@@ -15,11 +15,12 @@ enriched with headline/description/polygon within seconds.
 Every fetched feature goes through ingest() — dedup makes overlap with the
 push sources harmless.
 """
+import os
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, '/app/scripts')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import nws_api
 from ingest import ingest
@@ -46,17 +47,22 @@ def poll_once(zones: list):
 
 
 def main():
-    zones = config.env_list('API_ZONES')
-    if not zones:
-        print('api_poller: API_ZONES not set — poller idle', flush=True)
-        config.set_source_status('api', enabled=False, last_error='API_ZONES not set')
-        while True:
-            time.sleep(3600)
-
-    print(f'api_poller: watching zones {zones}', flush=True)
-    config.set_source_status('api', enabled=True)
-
+    last_zones = None
     while True:
+        zones = config.env_list('API_ZONES')
+        if not zones:
+            if last_zones != []:
+                print('api_poller: API_ZONES not set — poller idle', flush=True)
+                last_zones = []
+            config.set_source_status('api', enabled=False, last_error='API_ZONES not set')
+            time.sleep(10)
+            continue
+
+        if zones != last_zones:
+            print(f'api_poller: watching zones {zones}', flush=True)
+            last_zones = list(zones)
+        config.set_source_status('api', enabled=True)
+
         try:
             n = poll_once(zones)
             config.set_source_status('api', enabled=True,

@@ -1,22 +1,37 @@
 # NWS Alert Dashboard
 
-A self-hosted National Weather Service alert monitor with **three independent alert sources**, cross-source deduplication, polygon maps, and flexible notifications, all in one Docker container.
+A self-hosted National Weather Service alert monitor with **three independent alert sources**, cross-source deduplication, offline polygon maps, an integrated **Admin Panel**, **Local + OIDC Single Sign-On**, **offline LAN Whisper radio transcription**, and **Node-RED / Home Assistant smart-home MQTT**, all in one Docker container.
 
 | Source | Transport | Latency | Works offline? | Needs |
 |---|---|---|---|---|
 | **NWWS-OI** | XMPP push from the NWS Weather Wire Service | seconds | no | [free NWS credentials](https://www.weather.gov/nwws/) |
-| **NOAA Weather Radio** | RTL-SDR receiving NWR broadcasts (SAME/EAS decode) | seconds | **yes** | ~$30 RTL-SDR dongle |
+| **NOAA Weather Radio** | RTL-SDR receiving NWR broadcasts (SAME/EAS decode + optional LAN Whisper STT) | seconds | **yes** | ~$30 RTL-SDR dongle |
 | **NOAA REST API** | api.weather.gov polling | ≤ poll interval | no | nothing |
 
-The same warning usually arrives on all three. The **ingest core** dedups them (VTEC event tracking plus SAME county/time heuristics), notifies **exactly once** via whichever source delivered first, and folds the richer details (headline, full text, storm polygon) into one alert record as they land. You get the alert as soon as the fastest source delivers it.
+The same warning usually arrives on all three. The **ingest core** dedups them (VTEC event tracking plus SAME county/time heuristics), notifies **exactly once** via whichever source delivered first, and folds the richer details (headline, full text, storm polygon, Impact-Based Warning hazard tags, and storm motion) into one canonical alert record as they land. You get the alert as soon as the fastest source delivers it.
 
-**If your internet goes down, the radio path keeps working.** Alerts are decoded off the air, the broadcast audio is recorded, and the map falls back to locally cached county boundaries. Nothing in the warning path depends on the cloud.
+**If your internet goes down, the radio path keeps working.** Alerts are decoded off the air immediately from the SAME burst, the broadcast audio is recorded to `.wav`, maps fall back to locally cached county boundaries, and an optional **local LAN Whisper STT** hook transcribes the spoken broadcast and extracts wind speeds, hail sizes, tornado confirmation, and storm motion with zero cloud dependency.
 
-Push notifications still travel over your network, so a phone only receives them while it is on the same LAN as the container, and many phones drop a Wi-Fi network once they detect it has no internet. If you are counting on the radio path during an outage, pin a device to the local network or watch the dashboard directly, and keep a battery-backed weather radio as the real backstop.
+Push notifications still travel over your network, so a phone only receives them while it is on the same LAN as the container, and many phones drop a Wi-Fi network once they detect it has no internet. If you are counting on the radio path during an outage, pin a device to the local network, run local Node-RED / Home Assistant MQTT automations on your LAN, or watch the dashboard directly—and always keep a battery-backed weather radio as your primary life-safety backstop.
 
 > [!WARNING]
 > **Unofficial project. Not affiliated with, endorsed by, or supported by NOAA or the National Weather Service.**
 > Treat it as a *supplementary* monitor, **never your only source of life-safety warnings.** Software, hardware, radio reception, and network links can and do fail, delay, drop, or misreport alerts. Provided **with no warranty**. See [Disclaimer](#disclaimer) and [LICENSE](LICENSE).
+
+---
+
+## What's New in This Fork
+
+- **Authentication & OIDC Single Sign-On**: Built-in local accounts (Argon2id password hashing, hashed server-side sessions, CSRF protection, sliding-window login rate limiting) alongside full **OpenID Connect (OIDC) SSO** with PKCE (`S256`) for Authentik, Authelia, Pocket ID, Keycloak, Zitadel, Okta, and more. Public read-only dashboard by default (`AUTH_REQUIRE_LOGIN=false`) with admin-gated controls, or full private mode (`AUTH_REQUIRE_LOGIN=true`).
+- **6-Tab Live Admin Panel (`/admin`)**: Manage branding, default theme, radar, maps, retention, an interactive **Event Notification & Priority Routing Matrix**, API/NWWS/Radio sources, MQTT connection & advanced event filters, OIDC/local users, and dismissed alerts directly in the browser—with encrypted secret storage and dirty-only saves that never clobber untouched `.env` variables.
+- **Configurable Test Alert Modal & Main-Screen Dismiss/Delete**: Inject a test alert for **any specific NWS event code** (`TOR` Tornado Warning, `SVR`, `FFW`, `WSW`, etc.) with live priority preview, custom duration/text, a **synthetic warning polygon around your `LOCATION`** (to test offline map PNGs, Leaflet overlays, and radar), and a **dashboard-only dry-run toggle** that skips external notifications and MQTT. Signed-in admins can soft-dismiss active alerts (and restore them later) or permanently delete expired/test alerts and their audio/map files from the main screen.
+- **ADA / WCAG 2.1 AA & AAA Color Themes**: Accessible header theme picker with **Auto**, **Dark**, **Light**, **Rose (Pink Dark)**, **Sakura (Pink Light)**, **Ocean**, and **High Contrast (WCAG AAA)** palettes, household `SITE_DEFAULT_THEME` config, `:focus-visible` keyboard outlines, and `prefers-reduced-motion` support.
+- **Offline Radio LAN Whisper STT & NWS Voice Hazard Parser**: Optional local LAN transcription (`wyoming-faster-whisper` TCP or OpenAI-compatible Whisper HTTP) on recorded NOAA Weather Radio `.wav` files, paired with an NWS standardized voice phraseology parser that extracts spoken wind gusts, official NWS hail coin/ball sizes, radar-indicated vs. confirmed tornado status, PDS/Emergency wording, and storm motion when internet feeds are offline.
+- **Smart-Home & Node-RED MQTT Upgrade ([`MQTT.md`](MQTT.md))**: 100% backwards-compatible `/alert` and retained `/active` topics enriched with home point-in-polygon (`in_polygon`, `distance_mi`, `distance_km`), Impact-Based Warning `hazards`, `storm_motion` vectors, TTS-ready `instruction`/`transcript`, `map_url`/`audio_url` (`audio_ready` events), `/active` top-level rollups, deterministic `/clear` (`cancelled` and natural `expired`), retained `/status` heartbeat + LWT, TLS support, and independent **Advanced MQTT Event Filtering**.
+- **Hardened NWWS-OI XMPP Failover**: Disables `slixmpp` Direct TLS probing on port 5222 for clean STARTTLS handshakes, adds a fast TCP pre-flight check before connecting so silently-dropping NWS servers rotate in seconds instead of hanging, enforces an XMPP/MUC join handshake watchdog, and resets reconnect backoff after healthy sessions.
+- **Smart Live Radio Bar**: Automatically hides the Live Radio player (and returns `503` on `/stream` rather than blocking worker threads) whenever no RTL-SDR audio stream is actively flowing.
+
+---
 
 ## Screenshots
 
@@ -28,32 +43,29 @@ Push notifications still travel over your network, so a phone only receives them
 |---|---|
 | ![Push notification on a phone](docs/mobile_notification.png) | ![Installed PWA on a phone](docs/mobile_pwa.png) |
 
+---
+
 ## Features
 
-- **Web dashboard** (PWA): live-updating (SSE) active and historical alerts with source badges (RADIO / NWWS / API), full alert text, broadcast recordings, a live radio stream, searchable history, and interactive Leaflet maps served from a **local tile cache**. Light and dark themes, plus per-source health chips (tuned frequency, NWWS, API) that show at a glance when a source is down.
-- **Animated radar**: per-alert maps overlay time-correct NEXRAD radar for precip/convective events, looping across the event while it's active and replaying its timeframe afterward, with a pin marking your location. Online enrichment only; the offline notification maps are untouched.
-- **Alert updates**: in-place NWS revisions (reworded text, a tightened polygon, raised severity) update the alert and are flagged with an **UPDATED** badge and a collapsed revision history; optional re-notification on escalation (`RENOTIFY_ON_UPDATE`).
-- **Broad event coverage**: all SAME/EAS codes plus common non-EAS advisories (excessive heat, extreme cold, red flag, dense fog, wind, and so on) that only arrive via the API or NWWS sources. See the full [event reference](EVENTS.md); tune the set in `NOTIFY_EVENT_CODES`.
-- **Alert maps**: a per-alert PNG rendered offline (Pillow over cached OSM tiles) and attached to notifications, with the storm polygon when available and county boundaries otherwise.
-- **Notifications** via [Apprise](https://github.com/caronc/apprise): ntfy (with per-event priority and topic routing), Discord, Telegram, Pushover, email, and roughly 80 other services, plus browser web-push with per-device event filters.
-- **MQTT publishing** for Home Assistant automations.
-- **Location auto-setup**: set `LOCATION=lat,lon` and the county SAME code, UGC zones, and a radio frequency scan list are derived for you.
-- Frequency rotation with silence detection and primary failback, a rolling audio recorder, an Uptime Kuma heartbeat, and retention policies.
+- **Web dashboard** (PWA): live-updating (SSE) active and historical alerts with source badges (`RADIO` / `NWWS` / `API` / `TEST`), full alert text, broadcast recordings, an auto-detecting live radio stream, searchable history, and interactive Leaflet maps served from a **local tile cache**. Seven WCAG-verified theme choices plus per-source health chips.
+- **Animated radar**: per-alert maps overlay time-correct NEXRAD radar for precip/convective events, looping across the event while it's active and replaying its timeframe afterward, with a pin marking your location. Online enrichment only; offline notification maps remain untouched.
+- **Alert updates & escalations**: in-place NWS revisions (reworded text, tightened polygon, raised severity, or upgraded IBW hazard tags like `RADAR INDICATED` → `OBSERVED`) update the alert in place with an **UPDATED** badge and collapsed revision history, with configurable re-notification on escalation (`RENOTIFY_ON_UPDATE`).
+- **Broad event coverage**: all SAME/EAS codes plus common non-EAS advisories (excessive heat, extreme cold, red flag, dense fog, wind, marine, and more) that arrive via API or NWWS. See [`EVENTS.md`](EVENTS.md) and customize per-event routing in `/admin` → **Notifications & Routing**.
+- **Alert maps**: per-alert PNGs rendered offline (Pillow over cached OSM tiles) and attached to notifications, showing the storm polygon when available and county/zone boundaries otherwise.
+- **Notifications** via [Apprise](https://github.com/caronc/apprise): ntfy (with per-event priority and topic routing), Discord, Telegram, Pushover, email, and ~80 other services, plus browser Web Push with per-device priority or custom event filters.
+- **Smart-home MQTT** for Node-RED and Home Assistant with independent event filtering, home-in-polygon proximity, IBW hazards, storm motion, rollups, and lifecycle `/clear` events (see [`MQTT.md`](MQTT.md)).
+- **Location auto-setup**: set `LOCATION=lat,lon` and the county SAME code, UGC zones, and radio frequency scan list are derived automatically.
+- **Resilient operations**: frequency rotation with silence detection and primary failback, rolling audio recorder, Uptime Kuma push heartbeat, and automated retention cleanup.
+
+---
 
 ## Requirements
 
-Docker and Docker Compose on **linux/amd64** or **linux/arm64**. The image builds
-natively on both, so a Raspberry Pi 4/5 running a 64-bit OS, an ARM VPS, or Apple
-silicon works the same as an x86 host. There is nothing to pick at build time and
-the compose file is identical, though the first build takes noticeably longer on a
-Pi, since multimon-ng is compiled in-image.
+Docker and Docker Compose on **linux/amd64** or **linux/arm64**. The image builds natively on both (x86 servers, Raspberry Pi 4/5 64-bit, ARM VPS, Apple silicon).
 
-32-bit ARM (`armhf` / `armv7l`, e.g. Raspberry Pi OS 32-bit) is **not** supported:
-NumPy and Pillow ship no 32-bit ARM wheels, so pip falls back to long source builds
-needing toolchain packages the image does not carry. Reflash with the 64-bit OS;
-`uname -m` should print `aarch64`.
+32-bit ARM (`armhf` / `armv7l`, e.g. 32-bit Raspberry Pi OS) is **not** supported because NumPy and Pillow do not publish 32-bit ARM wheels. Use a 64-bit OS (`uname -m` → `aarch64`).
 
-To cross-build on a faster x86 machine for a Pi, buildx with QEMU works:
+To cross-build on a faster x86 machine for a Pi:
 
 ```bash
 docker buildx build --platform linux/arm64 -t nwsalertdashboard:arm64 .
@@ -61,66 +73,89 @@ docker buildx build --platform linux/arm64 -t nwsalertdashboard:arm64 .
 
 ### Windows
 
-Docker Desktop (WSL2 backend) runs the internet-only setup (NWWS-OI plus the REST
-API) with no changes to the compose file. Two things to get right up front:
+Docker Desktop (WSL2 backend) runs the internet-only setup (NWWS-OI + REST API) with no compose changes:
 
-- **Clone inside the WSL2 filesystem, not `C:\`.** The alert store is SQLite in WAL
-  mode, and WAL depends on file locking that is not reliable across the Windows drive
-  mount (`/mnt/c`). Keep the repo somewhere like
-  `\\wsl$\Ubuntu\home\you\NWS-Alert-Dashboard`, which is substantially faster too.
-- **Line endings.** Git for Windows defaults to `core.autocrlf=true`, and `run.sh`
-  checked out with CRLF makes the container exit immediately with
-  `bad interpreter: /bin/bash^M`. The repo ships a `.gitattributes` that forces LF, so
-  a fresh clone is fine; fix an older one with `git rm --cached -r . && git reset --hard`.
+- **Clone inside the WSL2 filesystem, not `C:\`.** SQLite WAL mode requires POSIX file locking that is unreliable over `/mnt/c`. Keep the repository under e.g. `\\wsl$\Ubuntu\home\you\NWS-Alert-Dashboard`.
+- **Line endings.** Ensure LF line endings on `scripts/*.sh` (`.gitattributes` enforces LF on fresh clones).
+- **RTL-SDR on Windows** requires bridging USB into WSL2's `docker-desktop` distro via [usbipd-win](https://github.com/dorssel/usbipd-win) across every reboot/replug and is untested; a dedicated Linux host or Raspberry Pi is strongly recommended for the VHF radio path, or set `RADIO_ENABLED=false` on Windows.
 
-**The RTL-SDR source is the hard part on Windows.** Docker Desktop cannot pass a USB
-device straight through: there is no `/dev/bus/usb` on a Windows host for the
-override file to bind. The dongle has to be bridged into WSL2 first with
-[usbipd-win](https://github.com/dorssel/usbipd-win) (`usbipd bind`, then `usbipd
-attach`), and since Docker Desktop runs the engine in its own `docker-desktop` distro
-rather than your default one, the attach generally has to target that distro. It also
-has to be re-attached after every reboot and every replug, which is awkward for
-something meant to run unattended.
+---
 
-That path is **untested here**; the radio source is only verified on Linux hosts. If
-you want the offline radio path, a cheap Linux box or a Raspberry Pi is much less
-trouble. Otherwise run Windows with `RADIO_ENABLED=false`: NWWS-OI and the API need no
-hardware at all.
-
-## Quick start (no SDR needed)
+## Quick Start (No SDR Needed)
 
 ```bash
-git clone https://github.com/robwolff3/NWS-Alert-Dashboard.git
+git clone https://github.com/arkhunter623/NWS-Alert-Dashboard.git
 cd NWS-Alert-Dashboard
 cp .env.example .env
-# edit .env: set LOCATION=lat,lon, API_USER_AGENT contact, and a
-# notification target (NTFY_* or NOTIFY_URLS); set RADIO_ENABLED=false
+# Optional: set LOCATION=lat,lon, API_USER_AGENT contact email, and RADIO_ENABLED=false in .env
+# (almost everything else can also be configured live in the /admin UI!)
 docker compose up -d --build
 ```
 
-Open `http://host:8082`. To verify notifications and map rendering end to end, uncheck **Hide test alerts** in the Alert History header to reveal the **Send test alert** button, then click it.
+1. Open `http://host:8082/setup` (or click **Setup Admin** in the header) to create your initial administrator account.
+2. Open **Admin** (`/admin`) to configure notification targets (ntfy / Apprise), MQTT, themes, or OIDC Single Sign-On.
+3. Back on the main dashboard, click **Send test alert** to inject any specific alert type (e.g. `TOR` Tornado Warning)—either as a **dashboard-only dry run** or through the full notification/MQTT pipeline!
 
-## Adding the radio source
+---
 
-1. Plug in an RTL-SDR dongle (RTL2832U). Find it: `lsusb | grep -i RTL`. (On a Windows host, read [Windows](#windows) first: the dongle has to be bridged into WSL2 and that path is untested.)
-2. `cp compose.override.example.yaml compose.override.yaml` and set the device path; set `RTL_DEVICE` in `.env`
-3. Set `RADIO_ENABLED=true`. Leave `RADIO_FREQUENCY` blank to scan all seven NWR channels until one decodes, or set your transmitter's frequency ([transmitter search](https://www.weather.gov/nwr/station_search))
-4. `docker compose up -d --build --force-recreate`
+## Adding the Radio Source (+ Optional Offline LAN Whisper STT)
 
-Reception notes: keep `RADIO_SQUELCH=0` (squelch can swallow SAME bursts), use `rtl_test -p` for the PPM correction, and expect the weekly RWT test (Wednesdays) as your end-to-end confirmation.
+1. Plug in an RTL-SDR dongle (RTL2832U) on a Linux host and confirm it appears: `lsusb | grep -i rtl`.
+2. Copy the override file to pass the USB bus into the container (survives USB replug/reboot renumbering):
+   ```bash
+   cp compose.override.example.yaml compose.override.yaml
+   ```
+3. Set `RADIO_ENABLED=true` in `.env` (or **Admin → Sources**). Leave `RADIO_FREQUENCY` blank to auto-scan NWR channels derived from `LOCATION`, or enter your local transmitter frequency ([NWR station search](https://www.weather.gov/nwr/station_search)).
+4. Rebuild/recreate:
+   ```bash
+   docker compose up -d --build --force-recreate
+   ```
 
-The image pins `rtl-sdr 0.6.0-3` on purpose. The newer RTL-SDR Blog fork silently ignores `-E deemp`, which breaks FM de-emphasis on NWR. Debian published that version for amd64, arm64 and armhf alike, and the build resolves the right one from `dpkg --print-architecture`, so the pin holds on ARM too.
+Reception notes: keep `RADIO_SQUELCH=0` (squelch can clip SAME bursts) and calibrate `RADIO_PPM` with `rtl_test -p` if needed. The Dockerfile pins Debian bullseye's `rtl-sdr 0.6.0-3` across `amd64`/`arm64` because the newer 2.0.2 fork silently ignores `-E deemp` FM de-emphasis.
+
+### Optional: 100% Offline Local LAN Whisper Transcription
+
+Digital SAME radio headers only encode event code, counties, and duration—spoken storm details (wind gusts, hail size, confirmed tornado vs. radar-indicated, storm motion) only exist in the voice broadcast. To extract them offline over your LAN:
+
+1. Point **Admin → Sources → Offline Radio LAN Speech-to-Text** at an existing Home Assistant `wyoming-whisper` server (TCP port `10300`) or local OpenAI-compatible Whisper HTTP endpoint (`/v1/audio/transcriptions`), **or** add a companion container to `compose.override.yaml`:
+   ```yaml
+   services:
+     wyoming-whisper:
+       image: rhasspy/wyoming-whisper:latest
+       container_name: wyoming-whisper
+       restart: unless-stopped
+       command: --model base.en --language en
+       volumes:
+         - ./whisper-data:/data
+   ```
+2. Check **Enable Local LAN Whisper Transcription** in **Admin → Sources** and click **Save Settings**.
+
+---
 
 ## Adding NWWS-OI
 
-1. [Apply for credentials](https://www.weather.gov/nwws/) (free; can take 30+ days)
-2. Set `NWWS_ENABLED=true`, `NWWS_USER`, `NWWS_PASS`
+1. [Request free NWWS-OI credentials](https://www.weather.gov/nwws/).
+2. Set `NWWS_ENABLED=true`, `NWWS_USER`, and `NWWS_PASS` in `.env` or **Admin → Sources** (then restart the container if enabling `NWWS_ENABLED` for the first time).
 
-The client connects to either NWWS server (College Park or Boulder), alternates hosts on reconnect, and keeps the session alive with XMPP pings. While NWWS is connected the REST poller relaxes to `API_POLL_SECS`; when it drops, polling tightens to `API_POLL_SECS_DEGRADED` automatically.
+The client alternates between the College Park and Boulder NWWS XMPP servers, runs a fast TCP pre-flight check (`NWWS_CONNECT_TIMEOUT`) and STARTTLS/MUC handshake watchdog so dead endpoints fail over within seconds, and maintains XEP-0199 keepalive pings. While NWWS-OI is healthy, REST polling relaxes to `API_POLL_SECS`; if NWWS-OI drops, polling tightens to `API_POLL_SECS_DEGRADED` automatically.
 
-## Home Assistant (MQTT)
+---
 
-Set `MQTT_ENABLED=true` and broker details. Each notified or updated alert publishes JSON to `nws-alerts/alert`, and a **retained** summary of active alerts to `nws-alerts/active`.
+## Node-RED & Home Assistant (MQTT)
+
+Enable MQTT in `.env` or **Admin → Integrations (MQTT)**. See **[`MQTT.md`](MQTT.md)** for the full payload schema, 3-tier offline failover table, and copy-pasteable Node-RED flows.
+
+| Topic | Retained? | Purpose |
+|---|---|---|
+| `{MQTT_TOPIC}/alert` | No | Event stream (`kind`: `"new"`, `"audio_ready"`, `"update"`) with proximity (`in_polygon`, `distance_mi`), IBW `hazards` (`max_wind_mph`, `max_hail_in`, `tornado_detection`, `pds`, `emergency`), `storm_motion`, TTS `instruction`/`transcript`, and `map_url`/`audio_url`. |
+| `{MQTT_TOPIC}/active` | **Yes** | Active non-test alerts summary plus top-level rollups (`all_clear`, `max_priority`, `top_eee`, `active_eees`, `any_in_polygon`, `nearest_distance_mi`, `max_wind_mph`, `max_hail_in`, `any_observed_tornado`). |
+| `{MQTT_TOPIC}/clear` | No | Deterministic end-of-alert event fired once when an alert is cancelled by NWS (`clear_reason: "cancelled"`) or naturally passes `expires_at` (`clear_reason: "expired"`), including `all_clear`. |
+| `{MQTT_TOPIC}/status` | **Yes** | Online/offline LWT heartbeat and per-source health (`radio`, `nwws`, `api`). |
+| `{MQTT_TOPIC}/test` | No | Dedicated target for dashboard test alerts when `MQTT_TEST_TOPIC_MODE=separate`. |
+
+Expand **Advanced Options — Event Filtering & Topic Controls** under **Admin → Integrations (MQTT)** to customize which events publish over MQTT (`all_nontest` default, `all`, `follow_notify`, `min_priority_3/4/5`, or `custom` per-event checkboxes) independently of your phone notification allowlist.
+
+Example Home Assistant trigger:
 
 ```yaml
 automation:
@@ -132,133 +167,122 @@ automation:
       service: notify.everyone
       data:
         title: "{{ trigger.payload_json.event_name }}"
-        message: "{{ trigger.payload_json.headline }}"
+        message: "{{ trigger.payload_json.instruction or trigger.payload_json.headline }}"
 ```
+
+---
 
 ## ntfy on Android
 
-Every alert carries a priority set by its event code (the `NOTIFY_PRIORITY_*_CODES` lists in `.env.example`), and the [ntfy](https://ntfy.sh/) Android app maps that priority onto Android's notification channels, so alerts can behave very differently by severity:
+Every alert is assigned a priority (`1–5`) from the **Event Notification & Priority Routing Matrix** (`NOTIFY_PRIORITY_*_CODES`), which maps onto Android notification channels in the [ntfy](https://ntfy.sh/) app:
 
-- **Top-priority events** (tornado warning, flash flood emergency) can pop up, vibrate, and sound an alarm. In the ntfy app you can set that subscription's channel to **override Do Not Disturb**, so a 3 a.m. tornado warning still wakes you even with the phone silenced.
-- **Mid-priority events** ring or buzz the way a normal notification does.
-- **Low-priority advisories** (heat, fog, frost) can come in as **silent notifications** that land in the shade without a sound, so routine statements do not nag you.
+- **Priority 5 (Critical — Tornado Warning, Flash Flood, Evacuation)** can pop up, sound an alarm, and **override Do Not Disturb**.
+- **Priority 4 / 3** ring or buzz normally.
+- **Low-priority advisories** can deliver silently, or route to dedicated topics via `NTFY_PRIORITY_*_TOPIC`.
 
-For finer control, route severities onto separate topics with `NTFY_PRIORITY_*_TOPIC`. Each topic is its own subscription in the app, so you can give each one its own sound, vibration, and DnD-override setting.
+---
 
 ## Configuration
 
-Everything is set with environment variables in `.env` (copy it from [`.env.example`](.env.example), which documents every option inline). The settings you are most likely to change:
+Settings can be configured in `.env` (see [`.env.example`](.env.example)) **or live in the `/admin` panel** (`SQLite settings → .env → default` precedence):
 
 | Variable | Default | What it does |
 |---|---|---|
-| `LOCATION` | none | Your `lat,lon`. Auto-derives the county SAME code, UGC zones, and the radio scan list for anything left blank below. |
-| `RADIO_ENABLED` | `true` | Enable the NOAA Weather Radio (RTL-SDR) source. |
-| `NWWS_ENABLED` | `false` | Enable the NWWS-OI push source (needs `NWWS_USER` / `NWWS_PASS`). |
-| `API_ENABLED` | `true` | Enable the api.weather.gov polling source. |
-| `API_USER_AGENT` | none | Contact string required by api.weather.gov; put your email here. |
-| `FILTER_SAME_CODES` | from `LOCATION` | County SAME codes to watch (space-separated `PSSCCC`). |
-| `FILTER_ZONES` | from `LOCATION` | UGC forecast zones for zone-based products (winter storms, etc.). |
-| `NOTIFY_EVENT_CODES` | all | Event codes allowed to notify; others are stored but stay silent. |
-| `RTL_DEVICE` | none | RTL-SDR USB device path (radio only; also set in `compose.override.yaml`). |
-| `RADIO_FREQUENCY` | scan | NWR frequency in MHz; blank scans all seven channels. |
+| `LOCATION` | none | Home `lat,lon`. Auto-derives county SAME code, UGC zones, map home pin, polygon distance, and radio scan list. |
+| `SITE_TITLE` / `SITE_SUBTITLE` / `SITE_FOOTER` | auto | Dashboard branding; subtitle auto-fills from `LOCATION` when blank. |
+| `SITE_DEFAULT_THEME` | `auto` | Default WCAG-verified theme: `auto`, `dark`, `light`, `rose` (Pink Dark), `sakura` (Pink Light), `ocean`, or `high-contrast`. |
+| `RADIO_ENABLED` | `true` | Enable the NOAA Weather Radio (RTL-SDR) pipeline. |
+| `RADIO_FREQUENCY` | scan | Primary NWR frequency in MHz (`162.400–162.550`); blank scans derived channels. |
+| `RADIO_STT_ENABLED` | `false` | Transcribe recorded radio `.wav` audio over LAN (`wyoming` TCP or `openai_http`) and parse spoken hazards. |
+| `NWWS_ENABLED` | `false` | Enable NWWS-OI XMPP push (`NWWS_USER`, `NWWS_PASS`, `NWWS_CONNECT_TIMEOUT`). |
+| `API_ENABLED` | `true` | Enable `api.weather.gov` polling (`API_ZONES`, `API_POLL_SECS`, `API_USER_AGENT`). |
+| `FILTER_SAME_CODES` / `FILTER_ZONES` | from `LOCATION` | Geographic county (`PSSCCC`) and forecast-zone (`UGC`) filters. |
 | `NTFY_URL` / `NTFY_USER` / `NTFY_PASS` | none | ntfy server shortcut with per-priority topic routing. |
-| `NOTIFY_URLS` | none | Space-separated Apprise URLs (Discord, Telegram, email, …). |
-| `NOTIFY_PRIORITY_{5,4,3}_CODES` | see example | Event codes mapped to each notification priority level. |
-| `MQTT_ENABLED` | `false` | Publish alert JSON to MQTT for Home Assistant. |
-| `MAP_ENABLED` | `true` | Cache tiles/boundaries and render per-alert maps offline. |
-| `RADAR_ENABLED` | `true` | Animated NEXRAD radar overlay on dashboard maps for precip/convective alerts. |
-| `RENOTIFY_ON_UPDATE` | `escalation` | Re-notify on in-place revisions: `off`, `escalation` (severity rise / PDS wording), or `all`. |
-| `WEB_PUSH_ENABLED` | `true` | Show the browser web-push controls in the dashboard. |
-| `ALLOW_DISMISS` | `false` | Allow hiding an alert from the dashboard. The app has no login; see [Restricting management endpoints](#restricting-management-endpoints). |
-| `SITE_TITLE` / `SITE_SUBTITLE` | auto | Dashboard heading; the subtitle auto-fills from `LOCATION` when blank. |
+| `NOTIFY_URLS` | none | Space-separated Apprise URLs (Discord, Telegram, Pushover, email, …). |
+| `NOTIFY_EVENT_CODES` | see example | Event codes allowed to send phone/Apprise/Web Push notifications. |
+| `NOTIFY_PRIORITY_{5,4,3}_CODES` | built-in | Event codes mapped to each priority tier (`5` Critical, `4` High, `3` Moderate). |
+| `RENOTIFY_ON_UPDATE` | `escalation` | Re-notify on in-place revisions: `off`, `escalation` (severity/IBW rise, PDS, Emergency), or `all`. |
+| `MQTT_ENABLED` | `false` | Publish alert JSON to MQTT (`MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`, `MQTT_TOPIC`). |
+| `MQTT_FILTER_MODE` | `all_nontest` | Independent MQTT event filter (`all_nontest`, `all`, `follow_notify`, `min_priority_3/4/5`, `custom`). |
+| `MQTT_TEST_TOPIC_MODE` | `normal` | Route dashboard test alerts on MQTT: `normal` (`/alert`), `separate` (`/test`), or `off`. |
+| `MAP_ENABLED` / `RADAR_ENABLED` | `true` | Offline PNG polygon map renderer and animated dashboard NEXRAD radar overlay. |
+| `WEB_PUSH_ENABLED` | `true` | Enable browser Web Push controls (`PUSH_VAPID_EMAIL`). |
+| `AUTH_REQUIRE_LOGIN` | `false` | `false` = public read-only view + admin login for management; `true` = login required for entire app. |
+| `OIDC_ENABLED` | `false` | Enable OIDC Single Sign-On (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ADMIN_GROUP`). |
+| `PUBLIC_BASE_URL` | none | External URL (e.g. `https://nwsalerts.example.com`) for OIDC callbacks and full MQTT media URLs. |
 
-See [`.env.example`](.env.example) for the complete, commented list: radio tuning, poll intervals, dedup window, map zoom/buffer, retention, and more.
+### Authentication, Admin Panel & Security Architecture
 
-### Choosing which events notify
+By default (`AUTH_REQUIRE_LOGIN=false`), the main alert view stays **publicly readable** (zero friction on wall tablets and family phones), while all **management endpoints and UI controls** (`/admin`, configurable **Send Test Alert**, **Dismiss**, and **Delete**) require an authenticated administrator session:
 
-`NOTIFY_EVENT_CODES` is an **opt-in allowlist**. Leave it blank (the default) and every event notifies; set it and only the listed event codes notify. Anything else is still ingested and shown on the dashboard; it just stays silent.
+- **Local Authentication (`scripts/auth.py`)**:
+  - Passwords require at least 12 characters and are hashed using **Argon2id** (`m=64 MiB, t=3, p=4`, RFC 9106 PHC format) with constant-time dummy-hash verification on unknown accounts to prevent username enumeration.
+  - Server-side sessions in SQLite store **only `SHA-256(session_token)`** (never raw cookie tokens), paired with `HttpOnly`, `SameSite=Lax`, `Secure` (over HTTPS) cookies, per-session 256-bit CSRF tokens (`X-CSRF-Token`), and automatic revocation of other sessions when a password changes.
+  - Pre-auth `/login` and `/setup` forms use HMAC-SHA256 double-submit CSRF tokens bound to a short-lived `HttpOnly` cookie, plus persisted sliding-window brute-force rate limiting (`429 Too Many Requests` + `Retry-After`).
+  - **First-run bootstrap**: When no users exist and OIDC is off, visit `/setup` once to create the initial local admin (after which `/setup` permanently locks), seed `AUTH_ADMIN_USER` + `AUTH_ADMIN_PASS` in `.env`, or run `docker exec -it nwsalertdashboard python3 /app/scripts/auth.py create-admin <username>` (and `reset-password <username>` for CLI recovery).
+- **OpenID Connect (OIDC) SSO (`scripts/oidc.py`)**:
+  - Works with Authentik, Authelia, Pocket ID, Keycloak, Zitadel, Okta, etc. via `.well-known/openid-configuration` discovery, Authorization Code flow + **PKCE (`S256`)**, browser-bound `state` cookie (anti-Login-CSRF), `nonce` verification, asymmetric JWKS verification (`RS*`, `PS*`, `ES*`, `EdDSA`), `/userinfo` enrichment, and optional `OIDC_ADMIN_GROUP` role mapping.
+  - Register `https://<your-host>/auth/oidc/callback` in your Identity Provider (and set `TRUST_PROXY=1` behind a trusted reverse proxy or set `PUBLIC_BASE_URL`).
+- **Admin Panel & Secret Storage (`scripts/settings.py`, `scripts/admin_schema.py`)**:
+  - Runtime settings configured under `/admin` follow precedence **`SQLite settings` → `.env` → default** with `/tmp/settings_updated` cross-daemon cache invalidation.
+  - Only settings explicitly changed in `/admin` are written to SQLite; untouched `.env` variables remain driven by `.env`.
+  - Stored credentials (`NWWS_PASS`, `NTFY_PASS`, `MQTT_PASS`, `NOTIFY_URLS`, `OIDC_CLIENT_SECRET`, `RADIO_STT_HTTP_KEY`) are encrypted at rest with **Fernet** (`AES-128-CBC` + `HMAC-SHA256`) using an auto-generated `0600` `/alerts/secret.key`.
+- **Private Dashboard Mode**: Set `AUTH_REQUIRE_LOGIN=true` (in `.env` or **Admin → Auth & Users**) to require sign-in before viewing any alerts, maps, SSE streams, or audio.
+- **Web Push Enrollment**: If the dashboard is public (`AUTH_REQUIRE_LOGIN=false`) and you want to restrict *new* browser Web Push enrollments to your LAN, restrict `POST /push/subscribe` and `POST /push/unsubscribe` by IP at your reverse proxy (leaving `/push/vapid-public-key` and `/push/info` reachable).
 
-You rarely need to prune it by geography: api.weather.gov only returns alerts for the zones and county derived from your `LOCATION`, so an inland setup never receives marine or tropical alerts even with those codes left in the list. Trim it to silence event *types* you don't want, such as dropping the advisory-tier codes to keep just warnings. [`EVENTS.md`](EVENTS.md) lists every event code, its name, and its VTEC mapping, plus the routine informational products that are intentionally left unmapped.
+### Upgrading an Existing `.env`-Only Instance
 
-### Restricting management endpoints
+Upgrading from an upstream `.env`-only `nws-alert-dashboard` deployment is **in-place and non-destructive**:
 
-The dashboard has **no login of its own**. Everything it serves is read-only
-except three endpoints:
+1. **Back up your data volume** (optional safety snapshot):
+   ```bash
+   cp -a ./alerts ./alerts.backup-$(date +%Y%m%d)
+   ```
+2. **Keep your existing `.env`, `./alerts`, and `./recordings` mounts** and rebuild:
+   ```bash
+   docker compose up -d --build --force-recreate
+   ```
+3. **What migrates automatically on boot**:
+   - `alerts.db` keeps all historical alerts, `.wav` recordings, `.png` maps, and cached OSM tiles/zones, adding new columns idempotently (`hazards`, `storm_motion`, `is_escalation`, `mqtt_notified`, `mqtt_cleared`—pre-existing expired alerts are marked cleared so they don't emit `/clear` events).
+   - Existing `/alerts/vapid_private.pem` & `push_subscriptions` stay intact—already-subscribed phones and browsers continue receiving Web Push notifications without re-enrolling.
+   - All existing `.env` settings continue to work as-is (`ENV` badge in `/admin`). Saving a change in `/admin` only overrides the specific field(s) you edited.
+4. **Claim your Admin account**: Visit `https://<your-host>/setup` (or click **Setup Admin** in the header) to create your admin login, then optionally configure OIDC SSO under `/admin` → **Auth & Users**. *(Note: if you previously used nginx `deny all` blocks on `/api/test-alert` or `/api/alerts/.../dismiss`, remove or relax them if you want signed-in admins to use those buttons remotely—both endpoints now enforce server-side admin authentication + CSRF.)*
 
-| Endpoint | What it does | Default |
-|---|---|---|
-| `POST /api/test-alert` | Injects a demo alert through the real pipeline, firing notifications to every configured target | always on |
-| `POST /api/alerts/<id>/dismiss` | Hides an alert from the dashboard (soft flag; the row is kept) | off (`ALLOW_DISMISS`) |
-| `POST /push/subscribe` · `POST /push/unsubscribe` | Enrolls or removes a browser for web-push | always on |
-
-`ALLOW_DISMISS=false` (the default) disables the dismiss route and hides its
-button. It is a runtime setting, so changing it needs only
-`docker compose up -d --force-recreate`, not a rebuild. The other two have no
-such switch, so gate them at the proxy if the dashboard is reachable beyond
-your LAN.
-
-All of them require a JSON content-type, which forces a CORS preflight and
-blocks naive cross-site form or image POSTs. That is a CSRF guard, not
-authentication: anyone who can load the page can still call them.
-
-With nginx, restrict the paths by client address. `allow`/`deny` match on
-`$remote_addr`, which at the TLS-terminating edge is the real client, so this
-needs no header trust and cannot be spoofed:
-
-```nginx
-# Regex locations take precedence over the "location /" prefix match, so this
-# wins wherever you put it in the server block.
-location ~ ^/api/(test-alert|alerts/[^/]+/dismiss)$ {
-    allow 192.168.0.0/16;
-    allow 10.0.0.0/8;
-    allow 127.0.0.1;
-    deny  all;
-
-    proxy_pass http://nwsalertdashboard:8082;
-    include /etc/nginx/proxy_params;
-}
-```
-
-On SWAG that whole allow/deny block is one line, `include
-/config/nginx/client-allow.conf;`, and the `proxy_pass` follows the same
-`$upstream_app` / `$upstream_port` pattern as the rest of the conf.
-
-Gating the push endpoints the same way means a device can only **enroll** for
-notifications while it is on your network. Delivery is unaffected: the push
-service talks to the browser directly, so a phone that subscribed at home keeps
-receiving alerts anywhere. Restrict only `subscribe` and `unsubscribe`; the
-page needs `/push/vapid-public-key` and `/push/info` to render its notification
-controls.
-
-To guard everything at once, put the whole vhost behind HTTP basic auth or a
-forward-auth provider instead. Service-worker registration under basic auth is
-occasionally unreliable on iOS, so check that push still subscribes after such
-a change.
+---
 
 ## Architecture
 
 ```
-RADIO: rtl_fm → recorder.py → multimon-ng → dsame3 ──→ notify.py ─┐
-NWWS:  nwws_client.py (slixmpp MUC) → nwws_parse.py ──────────────┼→ ingest.py → SQLite
-API:   api_poller.py (alerts/active) ─────────────────────────────┘      │
-                            notify-once → Apprise (+map PNG) + web push + MQTT
-web.py (Flask: SSE dashboard, Leaflet, /tiles) ←──────────────── SQLite
-map_cache.py (one-time: zone GeoJSON + OSM tiles → ./alerts/mapdata)
+RADIO: rtl_fm → recorder.py → multimon-ng → dsame3 → notify.py ──┐
+         └─► process_alert.py (.wav) → radio_stt.py (LAN Whisper)┼─► hazards.py
+NWWS:  nwws_client.py (slixmpp STARTTLS/watchdog) → nwws_parse.py┼─► ingest.py ──► SQLite (WAL)
+API:   api_poller.py (alerts/active + dynamic zones) → nws_api.py┘        │
+                                                                          ├─► notifier.py (Apprise + maps.py PNG)
+                                                                          ├─► push.py (Web Push)
+                                                                          └─► mqtt_pub.py (/alert /active /clear /status)
+web.py (Flask/Waitress: SSE, templates/static, /admin, /tiles) ◄── auth.py + oidc.py + settings.py
+map_cache.py (startup: county/zone GeoJSON + regional OSM tiles → /alerts/mapdata)
 ```
 
-Dedup: alerts carrying VTEC (NWWS, API) match on `office.phen.sig.etn.year`; radio SAME decodes match heuristically on event equivalence (SAME-to-VTEC code mapping) plus county FIPS overlap plus a `DEDUP_WINDOW_SECS` time window. The first source to land an alert claims the notification atomically; later arrivals enrich missing fields, and radio never overwrites richer text.
-
-When NWS reissues an alert in place (reworded text, a tightened polygon, raised severity) the rich sources overwrite the changed content, keep prior versions as a revision history, and optionally re-notify on escalation (`RENOTIFY_ON_UPDATE`). A radio-first alert triggers an immediate API poll, so the headline and polygon usually merge in within seconds, and a one-time map follow-up notification fires once the polygon arrives.
+---
 
 ## Testing
 
 ```bash
-# Dedup matrix + parser tests (in the running container)
+# Core cross-source dedup matrix & NWWS text parser suites
 docker exec nwsalertdashboard python3 /app/scripts/tests/test_dedup.py
 docker exec nwsalertdashboard python3 /app/scripts/tests/test_nwws_parse.py
 
-# Full radio-path E2E: synthesizes a SAME weekly test and pipes it through
-# recorder → multimon-ng → dsame3 → notify (use a test ntfy topic!)
+# Encrypted settings, Argon2id local auth, sessions/CSRF/rate-limit, and OIDC PKCE/JWKS suite
+docker exec nwsalertdashboard python3 /app/scripts/tests/test_auth_settings.py
+
+# Admin schema/lockout guards, custom test alerts, delete/restore, and WCAG 2.1 CSS contrast audit
+docker exec nwsalertdashboard python3 /app/scripts/tests/test_admin_phase34.py
+
+# IBW hazard & motion parsers, loopback Wyoming TCP Whisper STT, polygon proximity, and MQTT suite
+docker exec nwsalertdashboard python3 /app/scripts/tests/test_mqtt_phase5.py
+
+# Full radio-path E2E: synthesizes a SAME weekly test through recorder → multimon-ng → dsame3 → notify
 docker exec -e NTFY_TOPIC_DEFAULT=nws-test nwsalertdashboard \
   bash /app/scripts/tests/test_inject.sh
 
@@ -267,11 +291,16 @@ docker exec nwsalertdashboard python3 /app/scripts/nwws_client.py \
   --replay /app/scripts/tests/fixtures/TORDTX.txt --log-only
 ```
 
+---
+
 ## Notes
 
 - **ntfy map attachments** require `attachment-cache-dir` in your ntfy server config; without it the dashboard automatically falls back to text-only notifications.
+- **MQTT & Node-RED / Home Assistant**: see [`MQTT.md`](MQTT.md) for the complete topic map, Impact-Based Warning hazard fields, offline radio STT failover, and Node-RED smart-home recipes.
 - The OSM tile cache is a small one-time regional fetch (roughly 10 to 15 MB, throttled) consistent with the [OSM tile usage policy](https://operations.osmfoundation.org/policies/tiles/). Point `MAP_TILE_URL` at another provider or a self-hosted tile server if you need more.
-- api.weather.gov requires a contact address in `API_USER_AGENT`.
+- `api.weather.gov` requires a contact address in `API_USER_AGENT`.
+
+---
 
 ## Disclaimer
 
@@ -279,25 +308,26 @@ This software is an independent, hobbyist project. It is **not** affiliated with
 
 - **Not a primary warning source.** Use it to *supplement* official life-safety channels, never to replace them: NOAA Weather Radio, Wireless Emergency Alerts (WEA), outdoor sirens, TV and radio broadcasts, and the official [weather.gov](https://www.weather.gov/).
 - **No guarantee of accuracy, completeness, or timeliness.** Alerts may be missed, delayed, duplicated, mis-prioritized, or rendered incorrectly. Radio reception depends on hardware, antenna, terrain, and transmitter status; the push and poll sources depend on third-party availability.
-- **No warranty.** As stated in the [GPLv3 LICENSE](LICENSE), the software is provided "as is", without warranty of any kind.
-  You assume all risk for how you deploy it and what you rely on it for.
+- **No warranty.** As stated in the [GPLv3 LICENSE](LICENSE), the software is provided "as is", without warranty of any kind. You assume all risk for how you deploy it and what you rely on it for.
 - **Your responsibility:** comply with the terms of each data source you enable, including the [NWWS-OI](https://www.weather.gov/nwws/) usage guidelines, the [api.weather.gov](https://www.weather.gov/documentation/services-web-api) terms, and the [OpenStreetMap tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
+
+---
 
 ## Acknowledgements
 
-Built on a lot of excellent open-source work:
+Forked from and built upon **[Rob Wolff's NWS Alert Dashboard](https://github.com/robwolff3/NWS-Alert-Dashboard)**, along with excellent open-source projects:
 
-- **[dsame3](https://github.com/jamieden/dsame3)** handles SAME/EAS message decoding (a Python 3 SAME decoder in the `dsame` lineage); it is cloned and patched at build time.
-- **[multimon-ng](https://github.com/EliasOenal/multimon-ng)** does the SAME/AFSK demodulation from the FM audio stream.
+- **[dsame3](https://github.com/jamieden/dsame3)** handles SAME/EAS message decoding (cloned and patched at build time).
+- **[multimon-ng](https://github.com/EliasOenal/multimon-ng)** performs SAME/AFSK demodulation from the FM audio stream.
 - **[rtl-sdr](https://osmocom.org/projects/rtl-sdr/wiki)** (Osmocom) provides the RTL2832U SDR tools, including `rtl_fm`.
+- **[wyoming-whisper](https://github.com/rhasspy/wyoming-whisper)** / **Faster-Whisper** powers optional offline LAN radio voice transcription.
 - **[slixmpp](https://slixmpp.readthedocs.io/)** is the XMPP client for the NWWS-OI feed.
 - **[Apprise](https://github.com/caronc/apprise)** fans notifications out to dozens of services.
-- **[Leaflet](https://leafletjs.com/)** renders the interactive web maps.
-- **[OpenStreetMap](https://www.openstreetmap.org/copyright)** supplies the base map tiles (© OpenStreetMap contributors, [ODbL](https://opendatacommons.org/licenses/odbl/)).
-- The Python stack: **[Pillow](https://python-pillow.org/)**, **[Flask](https://flask.palletsprojects.com/)**, **[waitress](https://github.com/Pylons/waitress)**, **[pywebpush](https://github.com/web-push-libs/pywebpush)**, and **[paho-mqtt](https://github.com/eclipse/paho.mqtt.python)**.
+- **[Leaflet](https://leafletjs.com/)** renders interactive web maps over **[OpenStreetMap](https://www.openstreetmap.org/copyright)** base tiles (© OpenStreetMap contributors, [ODbL](https://opendatacommons.org/licenses/odbl/)).
+- The Python stack: **[Pillow](https://python-pillow.org/)**, **[Flask](https://flask.palletsprojects.com/)**, **[waitress](https://github.com/Pylons/waitress)**, **[pywebpush](https://github.com/web-push-libs/pywebpush)**, **[paho-mqtt](https://github.com/eclipse/paho.mqtt.python)**, **[argon2-cffi](https://github.com/hynek/argon2-cffi)**, **[Authlib](https://github.com/lepture/authlib)**, and **[cryptography](https://cryptography.io/)**.
 
 Alert data comes from the **U.S. National Weather Service and NOAA**: [api.weather.gov](https://www.weather.gov/documentation/services-web-api), the [NWWS-OI](https://www.weather.gov/nwws/) feed, and NOAA Weather Radio broadcasts. NWS products are public-domain U.S. government works.
 
 ## License
 
-[GPLv3](LICENSE) © 2026 Rob Wolff <rob@borked.io>
+[GPLv3](LICENSE) — Original work © 2026 Rob Wolff `<rob@borked.io>`; fork enhancements licensed under the same GNU General Public License v3.0 or later.

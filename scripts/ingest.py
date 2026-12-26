@@ -22,6 +22,7 @@ polygon) and never re-notify — except a single optional map follow-up when
 geometry arrives after the notification went out.
 """
 import json
+import os
 import re
 import sys
 import time
@@ -29,10 +30,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-sys.path.insert(0, '/app/scripts')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts as alertdb
 import config
 import fips_lookup
+import hazards as haz_mod
 import notifier
 import push as pushdb
 
@@ -71,6 +73,9 @@ class IncomingAlert:
     severity: Optional[str] = None
     onset_ts: Optional[float] = None
     is_test: bool = False
+    silent: bool = False             # dry-run: store + render map, skip external notifications/MQTT
+    hazards: Optional[dict] = None   # IBW hazard tags (tornado_detection, max_wind_mph, ...)
+    storm_motion: Optional[dict] = None
 
 
 def _derive_eee(a: IncomingAlert) -> Optional[str]:
@@ -176,6 +181,24 @@ def _merge_fields(a: IncomingAlert, cand: dict, eee_in: Optional[str]) -> dict:
             fields[col] = val
             revised.append(col)
 
+    # Merge IBW hazard tags and storm motion vectors
+    merged_haz_json, haz_changed = haz_mod.merge_hazards(
+        cand.get('hazards'),
+        a.hazards,
+        overwrite=(a.source in ('nwws', 'api')),
+    )
+    if merged_haz_json and (haz_changed or not cand.get('hazards')):
+        fields['hazards'] = merged_haz_json
+        if cand.get('hazards') and a.source in ('nwws', 'api') and haz_changed:
+            revised.append('hazards')
+
+    if a.storm_motion:
+        mot_json = json.dumps(a.storm_motion)
+        if not cand.get('storm_motion') or (
+            a.source in ('nwws', 'api') and mot_json != cand.get('storm_motion')
+        ):
+            fields['storm_motion'] = mot_json
+
     # Rich sources upgrade a radio-generic event name ("Tornado Warning" from
     # dsame3 is fine, but NWS names are authoritative for unmapped events).
     if a.source in ('nwws', 'api') and cand.get('first_source') == 'radio' \
@@ -239,6 +262,17 @@ def _publish_mqtt(alert_row: dict, kind: str):
         print(f'ingest: mqtt publish failed: {e}', flush=True)
 
 
+def _publish_mqtt_clear(alert_row: dict, reason: str):
+    """Publish end-of-alert lifecycle event to {MQTT_TOPIC}/clear once."""
+    if not config.env_bool('MQTT_ENABLED', False):
+        return
+    try:
+        import mqtt_pub
+        mqtt_pub.publish_clear(alert_row, reason=reason)
+    except Exception as e:
+        print(f'ingest: mqtt clear publish failed: {e}', flush=True)
+
+
 def _areas_line(alert_row: dict) -> str:
     """Reverse-FIPS county listing for the alert's affected area, e.g.
     'KY - Clark, Fayette, Madison'. Empty string if fips is unset/unknown."""
@@ -272,7 +306,6 @@ def _notify(alert_row: dict):
         pushdb.send_push(title, body, alert_row['priority'], alert_row.get('eee') or '')
     except Exception as e:
         print(f'ingest: web push failed: {e}', flush=True)
-    _publish_mqtt(alert_row, 'new')
 
 
 def _map_followup(alert_row: dict):
@@ -289,9 +322,11 @@ def _map_followup(alert_row: dict):
                   attach_path=str(Path(alertdb.MAPS_DIR) / map_file))
 
 
-def _is_escalation(cand: dict, fields: dict) -> bool:
-    """A revision counts as an escalation when severity rank rises or the alert
-    newly gains 'Tornado Emergency' / 'Particularly Dangerous Situation' wording."""
+def _is_escalation(cand: dict, fields: dict, incoming_hazards: Optional[dict] = None) -> bool:
+    """A revision counts as an escalation when severity rank rises, IBW tags
+    escalate (e.g. RADAR INDICATED → OBSERVED tornado, CONSIDERABLE/CATASTROPHIC
+    damage threat), or the alert newly gains 'Tornado Emergency' / 'Particularly
+    Dangerous Situation' wording."""
     new_sev = fields.get('severity')
     if new_sev and _SEVERITY_RANK.get(new_sev, 0) > _SEVERITY_RANK.get(cand.get('severity'), 0):
         return True
@@ -300,33 +335,43 @@ def _is_escalation(cand: dict, fields: dict) -> bool:
         old_text = ' '.join(filter(None, (cand.get('description'), cand.get('instruction'))))
         if not _ESCALATION_RE.search(old_text or ''):
             return True
+    if incoming_hazards:
+        old_haz = None
+        if cand.get('hazards'):
+            try:
+                old_haz = json.loads(cand['hazards'])
+            except ValueError:
+                old_haz = None
+        if haz_mod.hazards_escalated(old_haz, incoming_hazards):
+            return True
     return False
 
 
-def _renotify_decision(cand: dict, fields: dict, row: dict, now: float, action):
+def _renotify_decision(cand: dict, fields: dict, row: dict, now: float, action,
+                       incoming_hazards: Optional[dict] = None):
     """Whether a revision should re-notify, and whether it's an escalation.
     Gated by RENOTIFY_ON_UPDATE (off|escalation|all), the row already having
     notified, not being a terminating action, not expired, the event filter,
     and a throttle interval."""
+    escalation = _is_escalation(cand, fields, incoming_hazards=incoming_hazards)
     mode = config.env('RENOTIFY_ON_UPDATE', 'escalation').strip().lower()
     if mode not in ('escalation', 'all') or not cand.get('notified_at'):
-        return False, False
+        return False, escalation
     # CAN/EXP/UPG expire the row in this same merge (expires_at = now, which the
     # strict < check below would miss) — never re-notify a just-killed alert.
     if action in ('CAN', 'EXP', 'UPG'):
         return False, False
     exp = row.get('expires_at')
     if exp and exp < now:
-        return False, False
+        return False, escalation
     events = config.notify_event_codes()
     if events and row.get('eee') not in events and not row.get('is_test'):
-        return False, False
-    escalation = _is_escalation(cand, fields)
+        return False, escalation
     if mode == 'escalation' and not escalation:
         return False, False
     interval = config.env_int('RENOTIFY_MIN_INTERVAL_SECS', 600)
     if now - (cand.get('renotified_at') or 0) < interval:
-        return False, False
+        return False, escalation
     return True, escalation
 
 
@@ -395,7 +440,12 @@ def ingest(a: IncomingAlert) -> str:
             row = {**cand, **fields}
             do_renotify, escalation = (False, False)
             if revised:
-                do_renotify, escalation = _renotify_decision(cand, fields, row, now, action)
+                do_renotify, escalation = _renotify_decision(
+                    cand, fields, row, now, action, incoming_hazards=a.hazards
+                )
+                if escalation and not cand.get('is_escalation'):
+                    fields['is_escalation'] = 1
+                    row['is_escalation'] = 1
                 if do_renotify:
                     fields['renotified_at'] = now
                     row['renotified_at'] = now
@@ -415,6 +465,10 @@ def ingest(a: IncomingAlert) -> str:
                 _touch_radio_sentinels()
             alertdb._signal()
             _publish_mqtt(row, 'update')
+            if action in ('CAN', 'EXP', 'UPG') and (
+                cand.get('mqtt_notified') or cand.get('notified_at')
+            ):
+                _publish_mqtt_clear(row, reason='cancelled')
 
             renotify_mapped = False
             if do_renotify:
@@ -435,6 +489,16 @@ def ingest(a: IncomingAlert) -> str:
 
         priority, topic = config.priority_for_eee(eee_in)
         alert_id = alertdb.new_alert_id()
+        init_text = ' '.join(filter(None, (a.description, a.instruction)))
+        init_esc = bool(
+            (init_text and _ESCALATION_RE.search(init_text))
+            or (a.hazards and (a.hazards.get('pds') or a.hazards.get('emergency')))
+        )
+        haz_json = (
+            json.dumps(haz_mod.normalize_hazards(a.hazards), sort_keys=True)
+            if (a.hazards and haz_mod.has_any_hazard(a.hazards))
+            else None
+        )
         row = {
             'id':             alert_id,
             'eee':            eee_in,
@@ -462,6 +526,10 @@ def ingest(a: IncomingAlert) -> str:
             'severity':       a.severity,
             'onset':          a.onset_ts,
             'is_test':        int(a.is_test),
+            'hazards':        haz_json,
+            'storm_motion':   json.dumps(a.storm_motion) if a.storm_motion else None,
+            'is_escalation':  int(init_esc),
+            'mqtt_cleared':   0,
         }
         alertdb.insert_full(conn, row)
 
@@ -471,22 +539,35 @@ def ingest(a: IncomingAlert) -> str:
         events = config.notify_event_codes()
         filtered = bool(events) and eee_in not in events and not a.is_test
         expired  = a.expires_ts is not None and a.expires_ts < now
-        should_notify = not filtered and not expired
+        should_notify = (not a.silent) and (not filtered) and (not expired)
         claimed = should_notify and alertdb.claim_notification(conn, alert_id, now)
         conn.commit()
     finally:
         conn.close()
 
     print(f"ingest: {a.source} new alert {alert_id} ({a.event_name})"
-          + (' [notifying]' if claimed else ' [silent]'), flush=True)
+          + (' [notifying]' if claimed else (' [dry-run]' if a.silent else ' [silent]')),
+          flush=True)
 
     if a.source == 'radio':
         _touch_radio_sentinels()
+
+    if a.silent:
+        map_file = _render_map(row)
+        if map_file:
+            alertdb.set_map_file(alert_id, map_file)
+
     alertdb._signal()
 
     if claimed:
         row['notified_at'] = now
         _notify(row)
+
+    # MQTT evaluates its own event filter (`MQTT_FILTER_MODE` / `MQTT_EVENT_CODES`)
+    # independently of `NOTIFY_EVENT_CODES`, so decoupling phone pushes from
+    # smart-home MQTT works in both directions.
+    if not a.silent and not expired:
+        _publish_mqtt(row, 'new')
 
     return alert_id
 

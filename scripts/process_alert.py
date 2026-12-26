@@ -25,9 +25,11 @@ from typing import Optional
 
 MULTIMON_LOG = '/tmp/multimon.log'
 
-sys.path.insert(0, '/app/scripts')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alerts as alertdb
 import config
+import hazards
+import radio_stt
 
 
 def wait_for_nnnn(start_pos: int, timeout: float) -> Optional[float]:
@@ -126,13 +128,67 @@ def main():
 
     audio_path = str(Path(alertdb.AUDIO_DIR) / f"{alert_id}.wav")
     tmp_path   = audio_path + '.tmp.wav'
+    saved = False
     try:
         if resample_and_merge(segments, tmp_path, trim_start, trim_dur):
             Path(tmp_path).rename(audio_path)
             alertdb.update_alert_audio(alert_id, f"{alert_id}.wav")
+            saved = True
             print(f"process_alert: saved audio for {alert_id}", flush=True)
     finally:
         Path(tmp_path).unlink(missing_ok=True)
+
+    if not saved:
+        return
+
+    row = alertdb.get_alert(alert_id)
+    if not row:
+        return
+
+    # Notify MQTT immediately that the broadcast WAV is ready for playback
+    # (mqtt_pub enforces MQTT_FILTER_MODE and MQTT_PUBLISH_AUDIO_READY).
+    if config.env_bool('MQTT_ENABLED', False):
+        try:
+            import mqtt_pub
+            mqtt_pub.publish(row, 'audio_ready')
+        except Exception as e:
+            print(f'process_alert: mqtt audio_ready publish failed: {e}', flush=True)
+
+    # Optional offline LAN Speech-to-Text + NWS voice hazard/motion extraction
+    if not radio_stt.is_enabled():
+        return
+    if config.env_bool('RADIO_STT_ONLY_WHEN_UNENRICHED', False) and row.get('description'):
+        print(f'process_alert: {alert_id} already enriched by wire/API — skipping STT', flush=True)
+        return
+
+    alertdb.set_transcript_status(alert_id, 'pending')
+    try:
+        text = radio_stt.transcribe(audio_path)
+    except Exception as e:
+        print(f'process_alert: local STT failed for {alert_id}: {e}', flush=True)
+        alertdb.set_transcript_status(alert_id, 'failed')
+        return
+
+    if not text:
+        alertdb.set_transcript_status(alert_id, 'skipped')
+        return
+
+    v_haz = hazards.parse_voice_hazards(text, eee=row.get('eee'))
+    v_mot = hazards.parse_voice_motion(text)
+    updated_row, escalated = alertdb.apply_radio_transcript(
+        alert_id, text, voice_hazards=v_haz, voice_motion=v_mot
+    )
+    print(f'process_alert: transcribed {alert_id} ({len(text)} chars'
+          + (', +hazards' if v_haz else '')
+          + (', +motion' if v_mot else '')
+          + (', ESCALATED' if escalated else '') + ')', flush=True)
+
+    if updated_row and config.env_bool('MQTT_ENABLED', False):
+        try:
+            import mqtt_pub
+            mqtt_pub.publish(updated_row, 'update')
+        except Exception as e:
+            print(f'process_alert: mqtt transcript update failed: {e}', flush=True)
 
 
 if __name__ == '__main__':

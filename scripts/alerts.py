@@ -46,6 +46,11 @@ _MIGRATION_COLUMNS = [
     ('renotified_at', 'REAL'),              # last re-notification (throttle clock)
     ('revisions',    'TEXT'),               # JSON array of prior-version snapshots
     ('dismissed_at', 'REAL'),               # hidden from the dashboard by an operator
+    ('hazards',      'TEXT'),               # JSON dict of NWS IBW hazard tags
+    ('storm_motion', 'TEXT'),               # JSON dict of TIME...MOT...LOC storm vector
+    ('is_escalation', 'INTEGER DEFAULT 0'), # 1 if alert escalated (PDS/Emergency/Observed TOR)
+    ('mqtt_notified', 'INTEGER DEFAULT 0'), # 1 if published to MQTT as a new alert
+    ('mqtt_cleared', 'INTEGER DEFAULT 0'),  # 1 once /clear lifecycle event was emitted
 ]
 
 
@@ -95,6 +100,14 @@ def init_db():
         for col, decl in _MIGRATION_COLUMNS:
             try:
                 c.execute(f'ALTER TABLE alerts ADD COLUMN {col} {decl}')
+                if col == 'mqtt_cleared':
+                    # Mark already-expired historical rows cleared so the upgrade
+                    # does not emit /clear events for old past alerts.
+                    c.execute(
+                        'UPDATE alerts SET mqtt_cleared = 1 '
+                        'WHERE expires_at IS NOT NULL AND expires_at <= ?',
+                        (time.time(),)
+                    )
             except sqlite3.OperationalError:
                 pass  # column already exists
         c.execute('CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts(alert_time)')
@@ -200,6 +213,104 @@ def update_alert_audio(alert_id, audio_file):
     _signal()
 
 
+def set_transcript_status(alert_id: str, status: str):
+    with _conn() as c:
+        c.execute('UPDATE alerts SET transcript_status = ? WHERE id = ?',
+                  (status, alert_id))
+        c.commit()
+    _signal()
+
+
+def apply_radio_transcript(alert_id: str, transcript_text: str,
+                           voice_hazards=None, voice_motion=None):
+    """Persist offline radio STT transcript and fill any missing hazards/motion.
+
+    Never overwrites rich wire/API hazard fields (`overwrite=False`). Returns
+    `(updated_row_dict_or_None, newly_escalated_bool)`.
+    """
+    import os as _os
+    import sys as _sys
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    import hazards as haz_mod
+
+    conn = transaction()
+    newly_escalated = False
+    try:
+        row = conn.execute('SELECT * FROM alerts WHERE id = ?', (alert_id,)).fetchone()
+        if not row:
+            conn.rollback()
+            return None, False
+        cur = dict(row)
+        updates = {
+            'transcript': transcript_text,
+            'transcript_status': 'done',
+        }
+        old_haz = None
+        if cur.get('hazards'):
+            try:
+                old_haz = json.loads(cur['hazards'])
+            except ValueError:
+                old_haz = None
+        merged_json, changed = haz_mod.merge_hazards(
+            cur.get('hazards'), voice_hazards, overwrite=False
+        )
+        if merged_json and (changed or not cur.get('hazards')):
+            updates['hazards'] = merged_json
+            if haz_mod.hazards_escalated(old_haz, voice_hazards) and not cur.get('is_escalation'):
+                updates['is_escalation'] = 1
+                newly_escalated = True
+
+        if voice_motion and not cur.get('storm_motion'):
+            updates['storm_motion'] = json.dumps(voice_motion)
+
+        merge_alert(conn, alert_id, updates)
+        conn.commit()
+        fresh = conn.execute('SELECT * FROM alerts WHERE id = ?', (alert_id,)).fetchone()
+        out = dict(fresh) if fresh else None
+    finally:
+        conn.close()
+    _signal()
+    return out, newly_escalated
+
+
+def mark_mqtt_notified(alert_id: str):
+    """Record that an alert was published to MQTT so `/clear` fires when it ends."""
+    init_db()
+    with _conn() as c:
+        c.execute('UPDATE alerts SET mqtt_notified = 1 WHERE id = ?', (alert_id,))
+        c.commit()
+
+
+def claim_mqtt_clear(alert_id: str) -> bool:
+    """Atomically mark an alert's end-of-lifecycle MQTT /clear event as sent."""
+    init_db()
+    with _conn() as c:
+        cur = c.execute(
+            'UPDATE alerts SET mqtt_cleared = 1 WHERE id = ? AND COALESCE(mqtt_cleared, 0) = 0',
+            (alert_id,)
+        )
+        c.commit()
+        return cur.rowcount == 1
+
+
+def find_newly_expired_for_mqtt(now: float, max_age_secs: int = 7200) -> list[dict]:
+    """MQTT-published non-test alerts that recently expired and haven't emitted /clear yet."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            '''SELECT * FROM alerts
+                WHERE (COALESCE(mqtt_notified, 0) = 1 OR notified_at IS NOT NULL)
+                  AND COALESCE(is_test, 0) = 0
+                  AND COALESCE(mqtt_cleared, 0) = 0
+                  AND expires_at IS NOT NULL
+                  AND expires_at <= ?
+                  AND expires_at > ?
+                ORDER BY expires_at ASC LIMIT 50''',
+            (now, now - max_age_secs)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def update_alert(alert_id, transcript, transcript_status, audio_file=None):
     """Legacy helper (pre-rearchitecture transcript flow)."""
     with _conn() as c:
@@ -262,10 +373,72 @@ def dismiss_alert(alert_id) -> bool:
     return bool(n)
 
 
+def undismiss_alert(alert_id) -> bool:
+    """Restore a previously dismissed alert back onto the dashboard."""
+    init_db()
+    with _conn() as c:
+        n = c.execute(
+            'UPDATE alerts SET dismissed_at = NULL WHERE id = ? AND dismissed_at IS NOT NULL',
+            (alert_id,)
+        ).rowcount
+        c.commit()
+    if n:
+        _signal()
+    return bool(n)
+
+
+def get_dismissed_alerts(limit=200):
+    """Return dismissed alerts, most recently dismissed first."""
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            'SELECT * FROM alerts WHERE dismissed_at IS NOT NULL '
+            'ORDER BY dismissed_at DESC LIMIT ?',
+            (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _safe_unlink(base_dir: str, filename: str):
+    if not filename:
+        return
+    try:
+        base = Path(base_dir).resolve()
+        target = (base / filename).resolve()
+        if base in target.parents and target.is_file():
+            target.unlink()
+    except OSError:
+        pass
+
+
+def delete_alert(alert_id) -> bool:
+    """Permanently delete an alert row and its audio/map files from disk.
+
+    Callers should restrict hard-deletion to test alerts or expired alerts:
+    deleting a still-active real alert would cause api_poller to re-ingest and
+    re-notify on its next poll cycle.
+    """
+    init_db()
+    with _conn() as c:
+        row = c.execute(
+            'SELECT id, audio_file, map_file FROM alerts WHERE id = ?',
+            (alert_id,)
+        ).fetchone()
+        if not row:
+            return False
+        c.execute('DELETE FROM alerts WHERE id = ?', (alert_id,))
+        c.commit()
+    _safe_unlink(AUDIO_DIR, row['audio_file'])
+    _safe_unlink(MAPS_DIR, row['map_file'])
+    _signal()
+    return True
+
+
 def cleanup():
     """Purge old audio/map files, expired test alerts, and old DB records."""
-    audio_days = int(os.environ.get('AUDIO_RETAIN_DAYS', '365'))
-    db_days    = int(os.environ.get('DB_RETAIN_DAYS', '0'))
+    import config
+    audio_days = config.env_int('AUDIO_RETAIN_DAYS', 365)
+    db_days    = config.env_int('DB_RETAIN_DAYS', 0)
     now        = time.time()
     init_db()
 

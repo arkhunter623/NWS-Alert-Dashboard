@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en" data-default-theme="{{ default_theme or 'auto' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{ title }}</title>
+<script>(function(){var d=document.documentElement;var t=localStorage.getItem('theme')||d.getAttribute('data-default-theme')||'auto';if(t&&t!=='auto')d.setAttribute('data-theme',t);})();</script>
+<link rel="manifest" href="{{ base }}/manifest.json">
+<meta name="theme-color" content="#0f1117">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="NWR Alerts">
+<link rel="apple-touch-icon" href="{{ base }}/icons/icon-192.png">
+<link rel="stylesheet" href="{{ base }}/static/leaflet/leaflet.css">
+<link rel="stylesheet" href="{{ base }}/static/style.css?v={{ boot }}">
+<script src="{{ base }}/static/leaflet/leaflet.js"></script>
+</head>
+<body>
+<header>
+  <div class="header-brand">
+    <img src="{{ base }}/icons/logo.png" alt="NOAA Weather Radio All Hazards" class="nwr-logo">
+    <div>
+      <div class="header-title">{{ title }}</div>
+      <div class="header-subtitle">{{ subtitle }}</div>
+    </div>
+  </div>
+  <div class="header-right">
+    <div class="status-chips" id="src-health"></div>
+    <div class="auth-bar">
+      {% if user %}
+        <span class="auth-user{{ ' admin' if user.is_admin else '' }}"
+              title="Signed in via {{ user.auth_provider|upper }}{{ ' (Admin)' if user.is_admin else '' }}">
+          {{ user.display_name }}
+        </span>
+        {% if can_manage %}
+          <a class="auth-link" href="{{ base }}/admin">Admin</a>
+        {% endif %}
+        <form method="post" action="{{ base }}/logout" style="display:inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="auth-link">Sign out</button>
+        </form>
+      {% elif needs_setup %}
+        <a class="auth-link setup" href="{{ base }}/setup" title="Create initial administrator account">Setup Admin</a>
+      {% elif show_login_btn %}
+        <a class="auth-link" href="{{ base }}/login">Sign in</a>
+      {% endif %}
+    </div>
+    <select class="theme-select" id="theme-select" aria-label="Select color theme" onchange="setTheme(this.value)">
+      <option value="auto">◐ Auto</option>
+      <option value="dark">☾ Dark</option>
+      <option value="light">☀ Light</option>
+      <option value="rose">✿ Rose (Pink Dark)</option>
+      <option value="sakura">❀ Sakura (Pink Light)</option>
+      <option value="ocean">≈ Ocean</option>
+      <option value="high-contrast">◈ High Contrast</option>
+    </select>
+  </div>
+</header>
+
+<div class="live-player" id="live-player"{% if not (radio_enabled and radio_alive) %} style="display:none"{% endif %}>
+  <div class="live-dot" id="live-dot"></div>
+  <span class="live-label">Live Radio</span>
+  <audio id="live-audio" controls preload="none">
+    <source src="{{ base }}/stream" type="audio/wav">
+  </audio>
+</div>
+
+<div class="notif-bar" id="notif-bar" style="display:none">
+  <div class="notif-dot" id="notif-dot"></div>
+  <span class="live-label">Notifications</span>
+  <select id="notif-priority" class="notif-sel" style="display:none" onchange="updatePriority()">
+    <option value="2">All alerts</option>
+    <option value="3" selected>Moderate and above</option>
+    <option value="4">High and above</option>
+    <option value="5">Critical only</option>
+    <option value="custom">Custom…</option>
+  </select>
+  <button id="notif-toggle" class="notif-toggle" style="display:none" onclick="toggleCustomPanel()">▾</button>
+  <button id="notif-btn" class="notif-btn">Enable</button>
+</div>
+<div id="notif-panel" class="notif-panel" style="display:none">
+  <div class="notif-groups" id="notif-groups"></div>
+</div>
+
+<section id="active-section">
+  <div class="section-label" style="display:flex;align-items:center;justify-content:space-between;gap:1rem">
+    <span>Active Alerts</span>
+    <span class="updated" id="status">loading…</span>
+  </div>
+  <div id="active"></div>
+</section>
+
+<section>
+  <div class="section-label" style="display:flex;align-items:center;justify-content:space-between;gap:1rem">
+    <span>Alert History</span>
+    <div class="history-controls">
+      <label class="ctrl-toggle">
+        <input type="checkbox" id="hide-rwt" onchange="onHideRwtChange(this)"> Hide test alerts
+      </label>
+      {% if can_manage %}
+      <button class="page-btn test-btn" id="test-btn" type="button" onclick="openTestModal()"
+              title="Configure and inject a test alert">Send test alert</button>
+      {% endif %}
+    </div>
+  </div>
+  <div class="filter-bar">
+    <input type="search" id="hist-search" class="filter-input" autocomplete="off"
+           placeholder="Search event, headline, or text…" oninput="onFilterChange()">
+    <select id="hist-priority" class="filter-sel" onchange="onFilterChange()" title="Filter by priority">
+      <option value="">All priorities</option>
+      <option value="CRITICAL">Critical</option>
+      <option value="HIGH">High</option>
+      <option value="MODERATE">Moderate</option>
+      <option value="LOW">Low</option>
+    </select>
+    <span class="filter-count" id="hist-count"></span>
+  </div>
+  <div id="history"></div>
+</section>
+
+<footer class="site-footer">{{ footer }}</footer>
+
+{% if can_manage %}
+<div class="modal-backdrop" id="test-modal" style="display:none" onclick="onModalBackdrop(event)">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="test-modal-title">
+    <div class="modal-header">
+      <span class="modal-title" id="test-modal-title">Send Test Alert</span>
+      <button class="modal-close" type="button" onclick="closeTestModal()" aria-label="Close">&times;</button>
+    </div>
+
+    <div class="preset-bar">
+      <span class="preset-label">Quick pick:</span>
+      <button type="button" class="preset-chip" onclick="pickTestPreset('TOR')">TOR Tornado</button>
+      <button type="button" class="preset-chip" onclick="pickTestPreset('SVR')">SVR T-Storm</button>
+      <button type="button" class="preset-chip" onclick="pickTestPreset('FFW')">FFW Flash Flood</button>
+      <button type="button" class="preset-chip" onclick="pickTestPreset('WSW')">WSW Winter</button>
+      <button type="button" class="preset-chip" onclick="pickTestPreset('EHW')">EHW Heat</button>
+      <button type="button" class="preset-chip" onclick="pickTestPreset('DMO')">DMO Demo</button>
+    </div>
+
+    <form id="test-alert-form" onsubmit="submitTestAlert(event)">
+      <div class="form-row-2">
+        <div class="form-field">
+          <label class="form-label" for="test-eee">Alert Event Type</label>
+          <select class="form-input" id="test-eee" onchange="onTestEventChange()"></select>
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="test-duration">Duration</label>
+          <select class="form-input" id="test-duration">
+            <option value="5">5 minutes</option>
+            <option value="15" selected>15 minutes (default)</option>
+            <option value="30">30 minutes</option>
+            <option value="60">60 minutes</option>
+            <option value="0">Expired immediately (history test)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="test-prio-line">
+        Routed Priority: <span id="test-prio-badge" class="badge">MODERATE</span>
+      </div>
+
+      <div class="form-field">
+        <label class="form-label" for="test-headline">Custom Headline (optional)</label>
+        <input class="form-input" type="text" id="test-headline" maxlength="240"
+               placeholder="Leave blank for default test headline">
+      </div>
+
+      <div class="form-field">
+        <label class="form-label" for="test-desc">Custom Alert Text (optional)</label>
+        <textarea class="form-input" id="test-desc" rows="2" maxlength="4000"
+                  placeholder="Leave blank for default test body"></textarea>
+      </div>
+
+      <label class="check-row">
+        <input type="checkbox" id="test-polygon" checked>
+        <span>Generate synthetic warning polygon around home <code>LOCATION</code> (tests map &amp; radar)</span>
+      </label>
+
+      <label class="check-row">
+        <input type="checkbox" id="test-dryrun" onchange="updateDryRunHint()">
+        <span>Dashboard-only dry run (skip external notifications, Web Push &amp; MQTT)</span>
+      </label>
+
+      <div id="test-mode-hint" class="auth-alert err" style="margin-top:.75rem;margin-bottom:0">
+        Live pipeline mode: fires real notifications (Apprise, Web Push, and MQTT) prefixed with <strong>[TEST]</strong>.
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="page-btn" onclick="closeTestModal()">Cancel</button>
+        <button type="submit" class="btn-primary" id="test-submit-btn" style="width:auto">Send Test Alert</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}
+
+<script id="app-config" type="application/json">{{ app_config_json | safe }}</script>
+<script src="{{ base }}/static/app.js?v={{ boot }}"></script>
+</body>
+</html>

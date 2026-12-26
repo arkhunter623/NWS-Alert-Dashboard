@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en" data-default-theme="{{ default_theme or 'auto' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Admin Panel — {{ title }}</title>
+<script>(function(){var d=document.documentElement;var t=localStorage.getItem('theme')||d.getAttribute('data-default-theme')||'auto';if(t&&t!=='auto')d.setAttribute('data-theme',t);})();</script>
+<link rel="apple-touch-icon" href="{{ base }}/icons/icon-192.png">
+<link rel="stylesheet" href="{{ base }}/static/style.css?v={{ boot }}">
+</head>
+<body class="admin-body">
+<header>
+  <div class="header-brand">
+    <img src="{{ base }}/icons/logo.png" alt="NOAA Weather Radio All Hazards" class="nwr-logo">
+    <div>
+      <div class="header-title">{{ title }} — Admin</div>
+      <div class="header-subtitle">{{ subtitle }}</div>
+    </div>
+  </div>
+  <div class="header-right">
+    <a class="auth-link" href="{{ base }}/">&#8592; Dashboard</a>
+    <span class="auth-user admin">{{ user.display_name }}</span>
+    <form method="post" action="{{ base }}/logout" style="display:inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="auth-link">Sign out</button>
+    </form>
+    <select class="theme-select" id="theme-select" aria-label="Select color theme" onchange="setAdminTheme(this.value)">
+      <option value="auto">◐ Auto</option>
+      <option value="dark">☾ Dark</option>
+      <option value="light">☀ Light</option>
+      <option value="rose">✿ Rose (Pink Dark)</option>
+      <option value="sakura">❀ Sakura (Pink Light)</option>
+      <option value="ocean">≈ Ocean</option>
+      <option value="high-contrast">◈ High Contrast</option>
+    </select>
+  </div>
+</header>
+
+<nav class="admin-tabs" role="tablist">
+  <button type="button" class="admin-tab active" data-tab="general" onclick="switchTab('general')">General &amp; UI</button>
+  <button type="button" class="admin-tab" data-tab="notifications" onclick="switchTab('notifications')">Notifications &amp; Routing</button>
+  <button type="button" class="admin-tab" data-tab="sources" onclick="switchTab('sources')">Sources</button>
+  <button type="button" class="admin-tab" data-tab="integrations" onclick="switchTab('integrations')">Integrations (MQTT)</button>
+  <button type="button" class="admin-tab" data-tab="auth" onclick="switchTab('auth')">Auth &amp; Users</button>
+  <button type="button" class="admin-tab" data-tab="dismissed" onclick="switchTab('dismissed')">Dismissed Alerts <span id="dismissed-count"></span></button>
+</nav>
+
+<!-- ── TAB 1: General & UI ─────────────────────────────────────────────────── -->
+<div class="admin-pane active" id="pane-general">
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Dashboard Branding &amp; Core</div>
+    <div class="admin-card-desc">Site titles, home coordinates, cross-source deduplication window, and browser Web Push toggle.</div>
+    <div class="settings-grid" id="grid-general-core"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Animated Radar Overlay</div>
+    <div class="admin-card-desc">Client-side NEXRAD radar animation on dashboard alert maps (does not affect offline PNG notifications).</div>
+    <div class="settings-grid" id="grid-general-radar"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Offline Maps &amp; Data Retention</div>
+    <div class="admin-card-desc">Regional OSM tile cache parameters and automatic retention cleanup for recordings, maps, and DB rows.</div>
+    <div class="settings-grid" id="grid-general-maps"></div>
+    <div style="margin-top:1rem;display:flex;align-items:center;gap:.75rem">
+      <button type="button" class="page-btn" onclick="triggerCleanup(this)">Run Retention Cleanup Now</button>
+      <span class="form-hint" style="margin:0">Purges expired 24h test alerts, old audio/maps, and expired sessions.</span>
+    </div>
+  </div>
+</div>
+
+<!-- ── TAB 2: Notifications & Event Routing ────────────────────────────────── -->
+<div class="admin-pane" id="pane-notifications">
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Apprise &amp; ntfy Delivery Targets</div>
+    <div class="admin-card-desc">Secrets are encrypted at rest. Leave a configured secret blank to keep its existing value.</div>
+    <div class="settings-grid" id="grid-notif-targets"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Topics, Map Attachments &amp; Escalation Re-Notification</div>
+    <div class="admin-card-desc">Configure per-priority ntfy topics, offline map PNG attachments, and in-place NWS revision behavior.</div>
+    <div class="settings-grid" id="grid-notif-behavior"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Event Notification Gate &amp; Priority Routing Matrix</div>
+    <div class="admin-card-desc">
+      Check which event codes are allowed to send external notifications (<code>NOTIFY_EVENT_CODES</code>) and choose
+      each event's routed priority tier (<code>NOTIFY_PRIORITY_5/4/3_CODES</code>). Every ingested alert still shows on the dashboard regardless.
+    </div>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-bottom:.9rem">
+      <label class="check-row" style="margin:0 1rem 0 0">
+        <input type="checkbox" id="notify-all-gate" onchange="onNotifyAllGateToggle()">
+        <span><strong>Allow ALL event codes</strong> (empty gate)</span>
+      </label>
+      <button type="button" class="preset-chip" onclick="matrixPreset('nontest')">Select All Non-Tests</button>
+      <button type="button" class="preset-chip" onclick="matrixPreset('warnings')">Warnings &amp; Emergencies Only</button>
+      <button type="button" class="preset-chip" onclick="matrixPreset('none')">Uncheck All</button>
+    </div>
+    <div class="event-matrix" id="event-matrix"></div>
+  </div>
+</div>
+
+<!-- ── TAB 3: Sources ──────────────────────────────────────────────────────── -->
+<div class="admin-pane" id="pane-sources">
+  <div class="admin-panel-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.75rem;margin-bottom:.75rem">
+      <div>
+        <div class="admin-card-title" style="margin-bottom:.15rem">Cross-Source Geographic Filters</div>
+        <div class="admin-card-desc" style="margin-bottom:0">6-digit PSSCCC SAME county codes and UGC forecast zones shared across sources.</div>
+      </div>
+      <div id="admin-source-chips" style="display:flex;gap:.4rem;align-items:center"></div>
+    </div>
+    <div class="settings-grid" id="grid-sources-filters"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.75rem;margin-bottom:.6rem">
+      <div>
+        <div class="admin-card-title" style="margin-bottom:.15rem">NOAA REST API Poller</div>
+        <div class="admin-card-desc" style="margin-bottom:0">Zone list and poll intervals apply live on the next cycle.</div>
+      </div>
+      <button type="button" class="page-btn" onclick="triggerPollNow(this)">Trigger API Poll Now</button>
+    </div>
+    <div class="settings-grid" id="grid-sources-api"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">NWWS-OI (XMPP Push Stream)</div>
+    <div class="admin-card-desc">Fastest NWS push delivery. PIL and office filters update live; XMPP credentials/servers apply on reconnect or container restart.</div>
+    <div class="settings-grid" id="grid-sources-nwws"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">NOAA Weather Radio (RTL-SDR + SAME)</div>
+    <div class="admin-card-desc">Offline VHF broadcast capture. Audio capture windows and test-recording toggle apply live; RF tuning applies on container restart.</div>
+    <div class="settings-grid" id="grid-sources-radio"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Offline Radio LAN Speech-to-Text &amp; Voice Hazard Parser</div>
+    <div class="admin-card-desc">
+      Optional 100% offline LAN failover: transcribes recorded radio <code>.wav</code> broadcasts via a local
+      Wyoming <code>faster-whisper</code> TCP server or local OpenAI-compatible Whisper HTTP server, then extracts
+      wind speeds, NWS hail sizes, tornado confirmation, PDS/Emergency status, and storm motion when internet sources are down.
+    </div>
+    <div class="settings-grid" id="grid-sources-stt"></div>
+  </div>
+</div>
+
+<!-- ── TAB 4: Integrations (MQTT) ──────────────────────────────────────────── -->
+<div class="admin-pane" id="pane-integrations">
+  <div class="admin-panel-card">
+    <div class="admin-card-title">MQTT Broker &amp; Smart-Home Topics (Node-RED / Home Assistant)</div>
+    <div class="admin-card-desc">
+      Publishes <code>{MQTT_TOPIC}/alert</code>, retained <code>{MQTT_TOPIC}/active</code> (with rollups),
+      <code>{MQTT_TOPIC}/clear</code> (cancelled/expired), and retained <code>{MQTT_TOPIC}/status</code>.
+      See <code>MQTT.md</code> for full payload reference and Node-RED flows.
+    </div>
+    <div class="settings-grid" id="grid-integrations-mqtt"></div>
+
+    <details class="admin-advanced" id="mqtt-advanced">
+      <summary class="admin-advanced-summary">
+        <span>Advanced Options — Event Filtering &amp; Topic Controls</span>
+        <span id="mqtt-filter-summary" class="src-pill db"></span>
+      </summary>
+      <div class="admin-advanced-body">
+        <div class="admin-card-desc" style="margin-bottom:.85rem">
+          By default, MQTT publishes all real weather &amp; civil alerts (excluding routine broadcast tests) independently of your phone notification allowlist. Customize which events and lifecycle messages go over MQTT below.
+        </div>
+
+        <div class="settings-grid" id="grid-integrations-mqtt-adv"></div>
+
+        <div id="mqtt-custom-wrap" style="display:none;margin-top:1.1rem;padding-top:1rem;border-top:1px solid var(--border)">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.75rem">
+            <span class="form-label" style="margin:0">Custom Allowed MQTT Event Codes (<code>MQTT_EVENT_CODES</code>)</span>
+            <div style="display:flex;flex-wrap:wrap;gap:.4rem">
+              <button type="button" class="preset-chip" onclick="mqttCodePreset('nontest')">Select All Non-Tests</button>
+              <button type="button" class="preset-chip" onclick="mqttCodePreset('warnings')">Warnings &amp; Emergencies Only</button>
+              <button type="button" class="preset-chip" onclick="mqttCodePreset('copy_notify')">Copy from Notifications Tab</button>
+              <button type="button" class="preset-chip" onclick="mqttCodePreset('none')">Uncheck All</button>
+            </div>
+          </div>
+          <div class="notif-groups" id="mqtt-event-grid"></div>
+        </div>
+      </div>
+    </details>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Health Monitoring</div>
+    <div class="admin-card-desc">Optional Uptime Kuma / webhook push heartbeat URL.</div>
+    <div class="settings-grid" id="grid-integrations-health"></div>
+  </div>
+</div>
+
+<!-- ── TAB 5: Auth & Users ─────────────────────────────────────────────────── -->
+<div class="admin-pane" id="pane-auth">
+  <div class="admin-panel-card">
+    <div class="admin-card-title">Dashboard Access &amp; Session Security</div>
+    <div class="admin-card-desc">Control public read-only vs. login-required mode, session lifetime, and brute-force lockout thresholds.</div>
+    <div class="settings-grid" id="grid-auth-policy"></div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div class="admin-card-title">OpenID Connect (OIDC) Single Sign-On</div>
+    <div class="admin-card-desc">
+      Connect Authentik, Authelia, Pocket ID, Keycloak, Zitadel, or Okta using Authorization Code + PKCE (<code>S256</code>).
+    </div>
+    <div class="form-label">Callback / Redirect URI (register in your Identity Provider)</div>
+    <div class="copy-box">
+      <code id="oidc-callback-url"></code>
+      <button type="button" class="page-btn" onclick="copyCallbackUrl(this)">Copy</button>
+    </div>
+    <div class="settings-grid" id="grid-auth-oidc"></div>
+    <div style="margin-top:1rem;display:flex;align-items:center;gap:.75rem;flex-wrap:wrap">
+      <button type="button" class="page-btn" onclick="testOidcDiscovery(this)">Test OIDC Discovery</button>
+      <span id="oidc-test-result" class="form-hint" style="margin:0"></span>
+    </div>
+  </div>
+
+  <div class="admin-panel-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.75rem;margin-bottom:.85rem">
+      <div>
+        <div class="admin-card-title" style="margin-bottom:.15rem">User Accounts</div>
+        <div class="admin-card-desc" style="margin-bottom:0">Manage local accounts and provisioned SSO accounts.</div>
+      </div>
+      <button type="button" class="btn-primary" style="width:auto;padding:.4rem .8rem;font-size:.73rem"
+              onclick="openCreateUserModal()">+ Add Local User</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table class="admin-table">
+        <thead>
+          <tr>
+            <th>Username</th>
+            <th>Display Name</th>
+            <th>Provider</th>
+            <th>Role</th>
+            <th>Status</th>
+            <th>Last Sign-In</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="users-tbody">
+          <tr><td colspan="7" class="muted">Loading users…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ── TAB 6: Dismissed Alerts ─────────────────────────────────────────────── -->
+<div class="admin-pane" id="pane-dismissed">
+  <div class="admin-panel-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.75rem;margin-bottom:.85rem">
+      <div>
+        <div class="admin-card-title" style="margin-bottom:.15rem">Dismissed Alerts</div>
+        <div class="admin-card-desc" style="margin-bottom:0">
+          Alerts hidden from the main dashboard. Restore any alert to make it visible again, or permanently delete expired/test alerts.
+        </div>
+      </div>
+      <button type="button" class="page-btn" onclick="loadDismissed()">Refresh</button>
+    </div>
+    <div id="dismissed-list"></div>
+  </div>
+</div>
+
+<!-- Sticky Save Bar (shown on settings tabs) -->
+<div class="admin-toolbar" id="save-toolbar">
+  <span class="admin-status" id="save-status">Changes apply immediately across daemons (unless tagged restart).</span>
+  <div style="display:flex;gap:.5rem">
+    <button type="button" class="page-btn" onclick="loadSettings()">Discard Unsaved</button>
+    <button type="button" class="btn-primary" id="save-btn" style="width:auto;padding:.45rem 1.1rem"
+            onclick="saveAllSettings()">Save Settings</button>
+  </div>
+</div>
+
+<!-- Create Local User Modal -->
+<div class="modal-backdrop" id="create-user-modal" style="display:none" onclick="if(event.target===this)closeCreateUserModal()">
+  <div class="modal-card" style="max-width:440px">
+    <div class="modal-header">
+      <span class="modal-title">Create Local User</span>
+      <button class="modal-close" type="button" onclick="closeCreateUserModal()">&times;</button>
+    </div>
+    <form onsubmit="submitCreateUser(event)">
+      <div class="form-field">
+        <label class="form-label" for="nu-username">Username</label>
+        <input class="form-input" type="text" id="nu-username" required pattern="[A-Za-z0-9_.\-]{3,64}">
+      </div>
+      <div class="form-field">
+        <label class="form-label" for="nu-display">Display Name (optional)</label>
+        <input class="form-input" type="text" id="nu-display" maxlength="64">
+      </div>
+      <div class="form-field">
+        <label class="form-label" for="nu-password">Password (min 12 chars)</label>
+        <input class="form-input" type="password" id="nu-password" minlength="12" maxlength="256" required autocomplete="new-password">
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="nu-admin" checked>
+        <span>Grant Administrator privileges</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="page-btn" onclick="closeCreateUserModal()">Cancel</button>
+        <button type="submit" class="btn-primary" style="width:auto">Create User</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Reset / Change Password Modal -->
+<div class="modal-backdrop" id="pw-modal" style="display:none" onclick="if(event.target===this)closePwModal()">
+  <div class="modal-card" style="max-width:420px">
+    <div class="modal-header">
+      <span class="modal-title" id="pw-modal-title">Change Password</span>
+      <button class="modal-close" type="button" onclick="closePwModal()">&times;</button>
+    </div>
+    <form onsubmit="submitChangePassword(event)">
+      <input type="hidden" id="pw-user-id">
+      <div class="form-field">
+        <label class="form-label" for="pw-new">New Password (min 12 chars)</label>
+        <input class="form-input" type="password" id="pw-new" minlength="12" maxlength="256" required autocomplete="new-password">
+      </div>
+      <div class="form-field">
+        <label class="form-label" for="pw-confirm">Confirm New Password</label>
+        <input class="form-input" type="password" id="pw-confirm" minlength="12" maxlength="256" required autocomplete="new-password">
+      </div>
+      <div class="form-hint">Active sessions on other devices for this user will be signed out immediately.</div>
+      <div class="modal-actions">
+        <button type="button" class="page-btn" onclick="closePwModal()">Cancel</button>
+        <button type="submit" class="btn-primary" style="width:auto">Update Password</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<footer class="site-footer">{{ footer }}</footer>
+
+<script id="admin-config" type="application/json">{{ admin_config_json | safe }}</script>
+<script src="{{ base }}/static/admin.js?v={{ boot }}"></script>
+</body>
+</html>

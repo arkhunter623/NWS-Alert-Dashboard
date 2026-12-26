@@ -6,14 +6,16 @@
 #
 """api.weather.gov client: alert fetch + feature → IncomingAlert conversion."""
 import datetime
+import os
 import re
 import sys
 import time
 
 import requests
 
-sys.path.insert(0, '/app/scripts')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import hazards
 import nwws_parse
 from ingest import IncomingAlert
 
@@ -73,6 +75,13 @@ def feature_to_incoming(feature: dict) -> IncomingAlert:
     ugc  = set(p.get('geocode', {}).get('UGC', []))
 
     expires = _iso_ts(p.get('ends')) or _iso_ts(p.get('expires'))
+    cap_hazards = hazards.parse_cap_hazards(
+        params,
+        headline=p.get('headline'),
+        description=p.get('description'),
+        instruction=p.get('instruction'),
+    )
+    cap_motion = hazards.parse_cap_motion(params)
 
     return IncomingAlert(
         source='api',
@@ -90,6 +99,8 @@ def feature_to_incoming(feature: dict) -> IncomingAlert:
         geometry=feature.get('geometry'),
         severity=p.get('severity'),
         onset_ts=_iso_ts(p.get('onset')) or _iso_ts(p.get('effective')),
+        hazards=cap_hazards,
+        storm_motion=cap_motion,
     )
 
 

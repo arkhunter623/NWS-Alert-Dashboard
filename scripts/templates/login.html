@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en" data-default-theme="{{ default_theme or 'auto' }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sign In — {{ title }}</title>
+<script>(function(){var d=document.documentElement;var t=localStorage.getItem('theme')||d.getAttribute('data-default-theme')||'auto';if(t&&t!=='auto')d.setAttribute('data-theme',t);})();</script>
+<link rel="apple-touch-icon" href="{{ base }}/icons/icon-192.png">
+<link rel="stylesheet" href="{{ base }}/static/style.css?v={{ boot }}">
+</head>
+<body>
+<header>
+  <div class="header-brand">
+    <img src="{{ base }}/icons/logo.png" alt="NOAA Weather Radio All Hazards" class="nwr-logo">
+    <div>
+      <div class="header-title">{{ title }}</div>
+      <div class="header-subtitle">{{ subtitle }}</div>
+    </div>
+  </div>
+  <div class="header-right">
+    <select class="theme-select" id="theme-select" aria-label="Select color theme" onchange="setTheme(this.value)">
+      <option value="auto">◐ Auto</option>
+      <option value="dark">☾ Dark</option>
+      <option value="light">☀ Light</option>
+      <option value="rose">✿ Rose (Pink Dark)</option>
+      <option value="sakura">❀ Sakura (Pink Light)</option>
+      <option value="ocean">≈ Ocean</option>
+      <option value="high-contrast">◈ High Contrast</option>
+    </select>
+  </div>
+</header>
+
+<div class="auth-wrap">
+  <div class="auth-card">
+    <div class="auth-title">Sign In</div>
+    <div class="auth-sub">Authenticate to manage alerts and dashboard controls.</div>
+
+    {% if error %}
+      <div class="auth-alert err">{{ error }}</div>
+    {% endif %}
+    {% if notice %}
+      <div class="auth-alert ok">{{ notice }}</div>
+    {% endif %}
+
+    {% if oidc_enabled %}
+      <a class="btn-sso" href="{{ base }}/auth/oidc/login?next={{ next_url | urlencode }}">
+        Sign in with {{ oidc_provider_name }}
+      </a>
+    {% endif %}
+
+    {% if oidc_enabled and allow_local_login %}
+      <div class="auth-divider">or local account</div>
+    {% endif %}
+
+    {% if allow_local_login %}
+      <form method="post" action="{{ base }}/login">
+        <input type="hidden" name="csrf_token" value="{{ form_csrf }}">
+        <input type="hidden" name="next" value="{{ next_url }}">
+        <div class="form-field">
+          <label class="form-label" for="username">Username</label>
+          <input class="form-input" type="text" id="username" name="username"
+                 value="{{ username or '' }}" autocomplete="username" required autofocus>
+        </div>
+        <div class="form-field">
+          <label class="form-label" for="password">Password</label>
+          <input class="form-input" type="password" id="password" name="password"
+                 autocomplete="current-password" required>
+        </div>
+        <button class="btn-primary" type="submit">Sign in</button>
+      </form>
+    {% endif %}
+
+    {% if not require_login %}
+      <a class="auth-back" href="{{ base }}/">&#8592; Return to dashboard</a>
+    {% endif %}
+  </div>
+</div>
+
+<script src="{{ base }}/static/app.js?v={{ boot }}"></script>
+</body>
+</html>

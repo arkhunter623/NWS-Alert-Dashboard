@@ -9,25 +9,41 @@ import base64
 import json
 import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Optional
 
-DB_PATH  = '/alerts/alerts.db'
-KEY_DIR  = Path('/alerts')
-PRIV_KEY = KEY_DIR / 'vapid_private.pem'
-PUB_KEY  = KEY_DIR / 'vapid_public.txt'
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import alerts as alertdb
+import config
+
+
+def _db_path() -> str:
+    return alertdb.DB_PATH
+
+
+def _key_dir() -> Path:
+    return Path(_db_path()).parent
+
+
+def _priv_key() -> Path:
+    return _key_dir() / 'vapid_private.pem'
+
+
+def _pub_key() -> Path:
+    return _key_dir() / 'vapid_public.txt'
 
 
 def _conn():
-    conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
+    conn = sqlite3.connect(_db_path(), timeout=10, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def init_push():
     """Create push_subscriptions table and generate VAPID keys if needed."""
-    KEY_DIR.mkdir(parents=True, exist_ok=True)
+    _key_dir().mkdir(parents=True, exist_ok=True)
     with _conn() as c:
         c.execute('''
             CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -48,32 +64,35 @@ def init_push():
 
 
 def _ensure_keys():
-    if PRIV_KEY.exists() and PUB_KEY.exists():
+    priv_key = _priv_key()
+    pub_key = _pub_key()
+    if priv_key.exists() and pub_key.exists():
         try:
-            if (PRIV_KEY.stat().st_mode & 0o077):   # tighten a pre-existing key
-                os.chmod(PRIV_KEY, 0o600)
+            if (priv_key.stat().st_mode & 0o077):   # tighten a pre-existing key
+                os.chmod(priv_key, 0o600)
         except OSError:
             pass
         return
     from py_vapid import Vapid
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    _key_dir().mkdir(parents=True, exist_ok=True)
     v = Vapid()
     v.generate_keys()
-    v.save_key(str(PRIV_KEY))
+    v.save_key(str(priv_key))
     # Private key lives in the shared /alerts volume — lock it to the owner so
     # other containers/host users on that mount can't forge push to subscribers.
     try:
-        os.chmod(PRIV_KEY, 0o600)
+        os.chmod(priv_key, 0o600)
     except OSError as e:
         print(f'push: could not chmod VAPID key: {e}', flush=True)
     pub = v.public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
-    PUB_KEY.write_text(base64.urlsafe_b64encode(pub).rstrip(b'=').decode())
+    pub_key.write_text(base64.urlsafe_b64encode(pub).rstrip(b'=').decode())
     print('push: VAPID keys generated', flush=True)
 
 
 def get_public_key() -> str:
     _ensure_keys()
-    return PUB_KEY.read_text().strip()
+    return _pub_key().read_text().strip()
 
 
 def save_subscription(endpoint: str, p256dh: str, auth: str,
@@ -129,12 +148,13 @@ def send_push(title: str, body: str, priority: int, eee: str = ''):
         return
 
     _ensure_keys()
-    email = os.environ.get('PUSH_VAPID_EMAIL', 'admin@localhost')
+    email = config.env('PUSH_VAPID_EMAIL', 'admin@localhost')
     if not email.startswith('mailto:'):
         email = 'mailto:' + email
     payload = json.dumps({'title': title, 'body': body, 'priority': priority})
 
     from pywebpush import webpush, WebPushException
+    priv_key = str(_priv_key())
     for sub in subs:
         try:
             webpush(
@@ -143,7 +163,7 @@ def send_push(title: str, body: str, priority: int, eee: str = ''):
                     'keys': {'p256dh': sub['p256dh'], 'auth': sub['auth']},
                 },
                 data=payload,
-                vapid_private_key=str(PRIV_KEY),
+                vapid_private_key=priv_key,
                 vapid_claims={'sub': email},
                 ttl=3600,
             )

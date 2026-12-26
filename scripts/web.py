@@ -4,76 +4,105 @@
 # Copyright (C) 2026 Rob Wolff <rob@borked.io>
 # Licensed under the GNU General Public License v3.0 or later.
 #
-"""Minimal Flask frontend for dsame3 EAS alerts."""
-import sys
-sys.path.insert(0, '/app/scripts')
-
-import json
+"""Flask web frontend for NWS Alert Dashboard."""
 import os
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+
+import functools
+import json
 import re
 import struct
 import threading
 import time
 from pathlib import Path
-import html as _html
-from flask import Flask, jsonify, request, send_file, abort, Response, stream_with_context
+from urllib.parse import quote
+
+from flask import (
+    Flask,
+    Response,
+    abort,
+    g,
+    jsonify,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    stream_with_context,
+)
+
+import admin_schema
 import alerts as alertdb
+import auth
+import config as cfg
 import fips_lookup
+import oidc
 import push as pushdb
+import settings
 
-app = Flask(__name__)
+app = Flask(
+    __name__,
+    template_folder=str(Path(SCRIPT_DIR) / 'templates'),
+    static_folder=None,
+)
 
-# Optional reverse-proxy mount under a sub-path (e.g. served at /radio/). When
-# TRUST_PROXY is set, honor X-Forwarded-Prefix so request.script_root reflects
-# the mount and every emitted URL is prefixed; left at root ('') otherwise.
-# Off by default and trusts ONLY x_prefix (the app builds no absolute external
-# URLs): enable solely behind a proxy that authoritatively sets
-# X-Forwarded-Prefix AND strips any client-supplied one, else the prefix can be
-# spoofed. A direct public deployment must NOT set this.
+# Optional reverse-proxy support (e.g. nginx/SWAG/Traefik/Caddy terminating TLS
+# or mounting under a sub-path like /radio/). Enable ONLY behind a trusted proxy
+# that sets and strips X-Forwarded-* headers authoritatively.
 if os.environ.get('TRUST_PROXY', '').strip().lower() in ('1', 'true', 'yes', 'on'):
     from werkzeug.middleware.proxy_fix import ProxyFix
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_prefix=1)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
-# Changes on each container start — forces SW cache refresh after updates
+# Changes on each container start — forces SW / static asset cache refresh after updates
 _BOOT = int(time.time())
-
-SITE_TITLE    = os.environ.get('SITE_TITLE',    'NWS Alert Dashboard')
-SITE_SUBTITLE = os.environ.get('SITE_SUBTITLE', '')
-SITE_FOOTER   = os.environ.get('SITE_FOOTER',   '')
-
-# Web-push UI toggle: when false the dashboard hides the browser-notification
-# bar entirely (server still ignores any orphaned subscriptions).
-WEB_PUSH_ENABLED = os.environ.get('WEB_PUSH_ENABLED', 'true').strip().lower() \
-    not in ('0', 'false', 'no', 'off')
-
-# Dismiss toggle (default off): exposes POST /api/alerts/<id>/dismiss and the
-# per-card Dismiss button. The dashboard has no login of its own, so anyone who
-# can reach it can dismiss, so enable it only when the endpoint is restricted
-# at the reverse proxy. See "Restricting management endpoints" in the README.
-ALLOW_DISMISS = os.environ.get('ALLOW_DISMISS', 'false').strip().lower() \
-    in ('1', 'true', 'yes', 'on')
-
-# Radio toggle: when false there is no /tmp/audio_fifo to stream, so the
-# Live Radio player is omitted from the page entirely.
-RADIO_ENABLED = os.environ.get('RADIO_ENABLED', 'true').strip().lower() \
-    not in ('0', 'false', 'no', 'off')
-
-_LIVE_PLAYER_HTML = '''<div class="live-player">
-  <div class="live-dot" id="live-dot"></div>
-  <span class="live-label">Live Radio</span>
-  <audio id="live-audio" controls preload="none">
-    <source src="__BASE__/stream" type="audio/wav">
-  </audio>
-</div>'''
 
 DERIVED_JSON = '/alerts/derived_config.json'
 
 
-def _cached_zone_name(ugc):
+# ── Helpers & dynamic configuration ───────────────────────────────────────────
+
+def _base_prefix() -> str:
+    """Reverse-proxy mount prefix (request.script_root), restricted to URL-safe chars."""
+    return re.sub(r'[^A-Za-z0-9/_-]', '', request.script_root or '')
+
+
+def _cookie_path() -> str:
+    base = _base_prefix()
+    return base if base else '/'
+
+
+def _cookie_secure() -> bool:
+    return bool(request.is_secure or cfg.env_bool('AUTH_COOKIE_SECURE', False))
+
+
+def _json_for_script(obj) -> str:
+    """json.dumps safe for embedding inside a <script type="application/json"> tag."""
+    return json.dumps(obj).replace('</', '<\\/').replace('<!--', '<\\!--')
+
+
+_VALID_THEMES = frozenset({'auto', 'dark', 'light', 'rose', 'sakura', 'ocean', 'high-contrast'})
+
+
+def _default_theme() -> str:
+    t = cfg.env('SITE_DEFAULT_THEME', 'auto').strip().lower()
+    return t if t in _VALID_THEMES else 'auto'
+
+
+def _site_title() -> str:
+    return cfg.env('SITE_TITLE', 'NWS Alert Dashboard') or 'NWS Alert Dashboard'
+
+
+def _site_footer() -> str:
+    return cfg.env('SITE_FOOTER', '')
+
+
+def _cached_zone_name(ugc: str) -> str:
     """County/zone name from the offline map cache (fallback for the subtitle)."""
     if not ugc:
         return ''
-    import config as cfg
     p = Path(cfg.env('MAP_CACHE_DIR', '/alerts/mapdata')) / 'zones' / f'{ugc}.geojson'
     try:
         with open(p) as f:
@@ -82,10 +111,11 @@ def _cached_zone_name(ugc):
         return ''
 
 
-def _resolved_subtitle():
+def _resolved_subtitle() -> str:
     """SITE_SUBTITLE if set, else the detected location as 'City, County, ST'."""
-    if SITE_SUBTITLE:
-        return SITE_SUBTITLE
+    explicit = cfg.env('SITE_SUBTITLE', '').strip()
+    if explicit:
+        return explicit
     try:
         with open(DERIVED_JSON) as f:
             info = json.load(f)
@@ -102,16 +132,12 @@ def _resolved_subtitle():
         if state:
             parts.append(state)
         return ', '.join(parts)
-    return os.environ.get('LOCATION', '').strip()
+    return cfg.env('LOCATION', '').strip()
 
 
-def _radar_cfg():
+def _radar_cfg() -> dict:
     """Client config for the animated radar overlay (IEM NEXRAD N0Q tiles) and
-    the home-location pin. IEM re-serves NWS NEXRAD as Web-Mercator {z}/{x}/{y}
-    tiles with a {stamp} (UTCYYYYMMDDHHMM) time slot. All knobs env-overridable.
-    The browser fetches tiles directly; nothing here touches the offline PNG
-    renderer (maps.py)."""
-    import config as cfg
+    the home-location pin."""
     home = None
     try:
         with open(DERIVED_JSON) as f:
@@ -120,31 +146,27 @@ def _radar_cfg():
             home = [float(loc[0]), float(loc[1])]
     except (OSError, ValueError, TypeError):
         pass
-    try:
-        opacity = float(cfg.env('RADAR_OPACITY', '0.55'))
-    except ValueError:
-        opacity = 0.55
+    opacity = cfg.env_float('RADAR_OPACITY', 0.55)
     return {
-        'enabled':    cfg.env_bool('RADAR_ENABLED', True),
-        'home':       home,
-        'tile':       cfg.env('RADAR_TILE_URL',
-                              'https://mesonet.agron.iastate.edu/cache/tile.py/'
-                              '1.0.0/ridge::USCOMP-N0Q-{stamp}/{z}/{x}/{y}.png'),
-        'stepMin':    cfg.env_int('RADAR_STEP_MIN', 5),
-        'lookbackMin': cfg.env_int('RADAR_LOOKBACK_MIN', 20),
-        'maxFrames':  cfg.env_int('RADAR_MAX_FRAMES', 24),
+        'enabled':      cfg.env_bool('RADAR_ENABLED', True),
+        'home':         home,
+        'tile':         cfg.env('RADAR_TILE_URL',
+                                'https://mesonet.agron.iastate.edu/cache/tile.py/'
+                                '1.0.0/ridge::USCOMP-N0Q-{stamp}/{z}/{x}/{y}.png'),
+        'stepMin':      cfg.env_int('RADAR_STEP_MIN', 5),
+        'lookbackMin':  cfg.env_int('RADAR_LOOKBACK_MIN', 20),
+        'maxFrames':    cfg.env_int('RADAR_MAX_FRAMES', 24),
         'maxSpanHours': cfg.env_int('RADAR_MAX_SPAN_HOURS', 2),
-        'opacity':    opacity,
-        'frameMs':    cfg.env_int('RADAR_FRAME_MS', 450),
-        'dwellMs':    cfg.env_int('RADAR_DWELL_MS', 1400),
-        'latencySec': cfg.env_int('RADAR_LATENCY_SEC', 300),
+        'opacity':      opacity,
+        'frameMs':      cfg.env_int('RADAR_FRAME_MS', 450),
+        'dwellMs':      cfg.env_int('RADAR_DWELL_MS', 1400),
+        'latencySec':   cfg.env_int('RADAR_LATENCY_SEC', 300),
     }
 
 
-def _manifest(base=''):
-    """PWA manifest; start_url/scope/icons are prefixed by the mount base."""
+def _manifest(base: str = '') -> dict:
     return {
-        'name': 'NWS Alert Dashboard',
+        'name': _site_title(),
         'short_name': 'NWS Alerts',
         'description': 'Multi-source NWS alert monitor (NWWS-OI, weather radio, REST API)',
         'start_url': base + '/',
@@ -158,10 +180,21 @@ def _manifest(base=''):
         ],
     }
 
-_SW = f"""\
+
+def _service_worker_js(base: str) -> str:
+    return f"""\
 const CACHE = 'nwr-{_BOOT}';
-const BASE = '__BASE__';
-const STATIC = [BASE + '/', BASE + '/manifest.json', BASE + '/icons/icon-192.png', BASE + '/icons/icon-512.png', BASE + '/icons/notif-icon.png'];
+const BASE = '{base}';
+const STATIC = [
+  BASE + '/manifest.json',
+  BASE + '/static/style.css?v={_BOOT}',
+  BASE + '/static/app.js?v={_BOOT}',
+  BASE + '/static/leaflet/leaflet.css',
+  BASE + '/static/leaflet/leaflet.js',
+  BASE + '/icons/icon-192.png',
+  BASE + '/icons/icon-512.png',
+  BASE + '/icons/notif-icon.png'
+];
 
 self.addEventListener('install', e => {{
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(STATIC)).then(() => self.skipWaiting()));
@@ -176,9 +209,21 @@ self.addEventListener('activate', e => {{
 }});
 
 self.addEventListener('fetch', e => {{
+  if (e.request.method !== 'GET') return;
   const p = new URL(e.request.url).pathname;
   if (p.startsWith(BASE + '/api/') || p === BASE + '/events' || p === BASE + '/stream' ||
-      p.startsWith(BASE + '/audio/') || p.startsWith(BASE + '/push/')) return;
+      p.startsWith(BASE + '/audio/') || p.startsWith(BASE + '/push/') ||
+      p === BASE + '/login' || p === BASE + '/logout' || p === BASE + '/setup' ||
+      p.startsWith(BASE + '/auth/') || p.startsWith(BASE + '/admin')) return;
+
+  // Network-first for HTML navigations so auth state and live settings are never stale.
+  if (e.request.mode === 'navigate' || p === BASE + '/' || p === '/') {{
+    e.respondWith(
+      fetch(e.request).catch(() => caches.match(e.request))
+    );
+    return;
+  }}
+
   e.respondWith(
     caches.match(e.request).then(cached => {{
       if (cached) return cached;
@@ -218,1369 +263,9 @@ self.addEventListener('notificationclick', e => {{
 }});
 """
 
-_HTML = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>__TITLE__</title>
-<script>window.APP_BASE="__BASE__";</script>
-<script>window.RADAR_CFG=__RADAR_CFG__;</script>
-<script>(function(){var t=localStorage.getItem('theme');if(t&&t!=='auto')document.documentElement.setAttribute('data-theme',t);})();</script>
-<link rel="manifest" href="__BASE__/manifest.json">
-<meta name="theme-color" content="#0f1117">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="NWR Alerts">
-<link rel="apple-touch-icon" href="__BASE__/icons/icon-192.png">
-<link rel="stylesheet" href="__BASE__/static/leaflet/leaflet.css">
-<script src="__BASE__/static/leaflet/leaflet.js"></script>
-<style>
-:root {
-  --bg:      #0f1117;
-  --surface: #1a1d26;
-  --border:  #2a2d3a;
-  --text:    #e2e8f0;
-  --muted:   #64748b;
-  --p5:    #dc2626; --p5-bg: #2d0a0a;
-  --p4:    #ea580c; --p4-bg: #2d1007;
-  --p3:    #ca8a04; --p3-bg: #2a1a00;
-  --p2:    #2563eb; --p2-bg: #0c1a3e;
-  color-scheme: dark;
-}
-/* Light theme — applied when the user picks it, or by OS preference when they
-   haven't (auto). The early inline script sets data-theme for explicit picks. */
-:root[data-theme="light"]{
-  --bg:#f4f6fa; --surface:#ffffff; --border:#d6dbe4;
-  --text:#1a1d26; --muted:#5a6577;
-  --p5:#dc2626; --p5-bg:#fde8e8;
-  --p4:#ea580c; --p4-bg:#fdebd8;
-  --p3:#b8860b; --p3-bg:#fbf3d2;
-  --p2:#2563eb; --p2-bg:#dde8fd;
-  color-scheme: light;
-}
-@media (prefers-color-scheme: light){
-  :root:not([data-theme]){
-    --bg:#f4f6fa; --surface:#ffffff; --border:#d6dbe4;
-    --text:#1a1d26; --muted:#5a6577;
-    --p5:#dc2626; --p5-bg:#fde8e8;
-    --p4:#ea580c; --p4-bg:#fdebd8;
-    --p3:#b8860b; --p3-bg:#fbf3d2;
-    --p2:#2563eb; --p2-bg:#dde8fd;
-    color-scheme: light;
-  }
-}
-*{box-sizing:border-box;margin:0;padding:0}
-body{
-  font-family:'JetBrains Mono','Fira Code',ui-monospace,monospace;
-  background:var(--bg);color:var(--text);
-  min-height:100vh;padding:1.5rem;max-width:900px;margin:0 auto;
-}
-header{
-  display:flex;align-items:center;justify-content:space-between;
-  margin-bottom:1.5rem;padding-bottom:1rem;border-bottom:1px solid var(--border);
-}
-.header-brand{display:flex;align-items:center;gap:.9rem}
-.nwr-logo{height:52px;width:auto;flex-shrink:0}
-.header-title{font-size:1rem;font-weight:700;letter-spacing:.03em;line-height:1.2}
-.header-subtitle{font-size:.7rem;color:var(--muted);letter-spacing:.05em;margin-top:.15rem}
-.header-right{display:flex;align-items:center;gap:.6rem}
-.status-chips{display:flex;flex-wrap:wrap;gap:.3rem;justify-content:flex-end;max-width:14rem}
-.theme-toggle{
-  background:var(--surface);border:1px solid var(--border);color:var(--text);
-  width:1.9rem;height:1.9rem;border-radius:.4rem;font-size:.85rem;line-height:1;
-  cursor:pointer;flex-shrink:0;display:flex;align-items:center;justify-content:center;
-}
-.theme-toggle:hover{background:var(--border)}
-.updated{
-  font-size:.65rem;font-weight:400;color:var(--muted);
-  text-transform:none;letter-spacing:normal;
-}
-.history-controls{display:flex;align-items:center;gap:0}
-.ctrl-toggle,.test-btn{
-  border-left:1px dashed var(--border);padding-left:.75rem;margin-left:.75rem;
-}
-.ctrl-toggle{
-  font-size:.65rem;font-weight:400;text-transform:none;letter-spacing:normal;
-  color:var(--muted);cursor:pointer;display:flex;align-items:center;gap:.3rem;
-}
-.filter-bar{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.85rem}
-.filter-input{
-  flex:1 1 12rem;min-width:8rem;
-  background:var(--bg);border:1px solid var(--border);color:var(--text);
-  padding:.3rem .6rem;border-radius:.25rem;font-size:.75rem;font-family:inherit;
-}
-.filter-sel{
-  background:var(--bg);border:1px solid var(--border);color:var(--text);
-  padding:.3rem .5rem;border-radius:.25rem;font-size:.75rem;font-family:inherit;cursor:pointer;
-}
-.filter-count{font-size:.65rem;color:var(--muted);margin-left:auto;white-space:nowrap}
-.section-label{
-  font-size:.8rem;font-weight:700;letter-spacing:.12em;
-  text-transform:uppercase;color:var(--text);
-  margin-bottom:.85rem;padding-bottom:.5rem;
-  border-bottom:2px solid var(--border);
-}
-section + section{margin-top:2rem}
-.card{
-  background:var(--surface);border:1px solid var(--border);
-  border-radius:.5rem;padding:1.25rem;margin-bottom:.75rem;
-  border-left:3px solid var(--border);
-}
-.card.p5{border-left-color:var(--p5);background:var(--p5-bg)}
-.card.p4{border-left-color:var(--p4);background:var(--p4-bg)}
-.card.p3{border-left-color:var(--p3);background:var(--p3-bg)}
-.card.p2{border-left-color:var(--p2);background:var(--p2-bg)}
-.card.active{box-shadow:0 0 0 1px currentColor}
-.card.p5.active{box-shadow:0 0 0 1px var(--p5)}
-.card.p4.active{box-shadow:0 0 0 1px var(--p4)}
-.card.p3.active{box-shadow:0 0 0 1px var(--p3)}
-.card.p2.active{box-shadow:0 0 0 1px var(--p2)}
-.card-header{
-  display:flex;align-items:baseline;justify-content:space-between;
-  gap:1rem;margin-bottom:.4rem;
-}
-.event-name{font-size:1rem;font-weight:700}
-.card-meta{font-size:.8rem;font-weight:600;white-space:nowrap}
-@media (max-width:480px){
-  /* Title and time frame collide on narrow screens — stack the time below. */
-  .card-header{flex-direction:column;align-items:flex-start;gap:.2rem}
-}
-.badge{
-  display:inline-block;font-size:.6rem;font-weight:700;
-  padding:.1rem .35rem;border-radius:.25rem;margin-right:.4rem;
-  vertical-align:middle;
-}
-.p5 .badge{background:var(--p5);color:#fff}
-.p4 .badge{background:var(--p4);color:#fff}
-.p3 .badge{background:var(--p3);color:#fff}
-.p2 .badge{background:var(--p2);color:#fff}
-.active-badge{
-  display:inline-block;font-size:.6rem;font-weight:700;
-  padding:.1rem .35rem;border-radius:.25rem;margin-left:.4rem;
-  vertical-align:middle;animation:pulse 2s infinite;
-}
-.p5 .active-badge{background:var(--p5);color:#fff}
-.p4 .active-badge{background:var(--p4);color:#fff}
-.p3 .active-badge{background:var(--p3);color:#fff}
-.p2 .active-badge{background:var(--p2);color:#fff}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
-.updated-badge{
-  display:inline-block;font-size:.6rem;font-weight:700;letter-spacing:.03em;
-  padding:.1rem .35rem;border-radius:.25rem;margin-left:.4rem;vertical-align:middle;
-  background:#b45309;color:#fff;cursor:default;
-}
-.revisions{margin-top:.5rem;font-size:.75rem}
-.revisions>summary{
-  cursor:pointer;color:var(--muted);font-size:.7rem;font-weight:600;
-  letter-spacing:.04em;text-transform:uppercase;
-}
-.rev-entry{
-  border-left:2px solid var(--border);padding:.15rem 0 .15rem .6rem;margin:.45rem 0;
-}
-.rev-when{color:var(--muted);font-size:.65rem}
-.rev-fields{color:var(--text);margin:.1rem 0}
-.rev-entry pre{
-  white-space:pre-wrap;font-family:inherit;font-size:.72rem;line-height:1.5;
-  color:var(--muted);margin:.25rem 0 0;
-}
-.card-footer{display:flex;justify-content:flex-end;margin-top:.6rem}
-.dismiss-btn{
-  background:transparent;border:1px solid var(--border);color:var(--muted);
-  padding:.25rem .6rem;border-radius:.25rem;font-size:.7rem;font-weight:600;
-  font-family:inherit;cursor:pointer;
-}
-.dismiss-btn:hover{border-color:var(--muted);color:var(--text)}
-.dismiss-btn:disabled{opacity:.5;cursor:default}
-.expires{font-size:.65rem;color:var(--muted);margin-bottom:.5rem}
-.alert-technical{margin-top:.6rem}
-.src-badges{margin-top:.4rem}
-.src-badges .src-badge:first-child{margin-left:0}
-.eee{font-size:.65rem;color:var(--muted);margin-bottom:.5rem;font-family:monospace}
-.header-msg{
-  font-size:.75rem;color:var(--muted);margin-bottom:.75rem;
-  word-break:break-all;font-family:monospace;white-space:pre-line;
-}
-.transcript-wrap{
-  margin-top:.75rem;padding-top:.75rem;
-  border-top:1px solid rgba(255,255,255,.07);
-}
-.transcript-label{
-  font-size:.6rem;font-weight:700;letter-spacing:.1em;
-  text-transform:uppercase;color:var(--muted);margin-bottom:.35rem;
-}
-.transcript{font-size:.9rem;line-height:1.6}
-.transcript-pending,.transcript-failed{font-size:.8rem;color:var(--muted);font-style:italic}
-.src-badge{
-  display:inline-block;font-size:.55rem;font-weight:700;letter-spacing:.08em;
-  padding:.1rem .35rem;border-radius:.2rem;margin-left:.35rem;
-  vertical-align:middle;border:1px solid var(--border);color:var(--muted);
-}
-.src-radio{border-color:#3b82f6;color:#60a5fa}
-.src-nwws{border-color:#a855f7;color:#c084fc}
-.src-api{border-color:#10b981;color:#34d399}
-.src-test{border-color:#f59e0b;color:#fbbf24}
-.card.test{border-style:dashed;opacity:.85}
-.headline{font-size:.85rem;font-weight:600;margin:.5rem 0;line-height:1.4}
-.areas-line{
-  font-size:.75rem;font-weight:700;letter-spacing:.1em;
-  color:var(--muted);margin:.2rem 0;
-}
-.alert-details{margin-top:.5rem}
-.alert-details summary{
-  font-size:.65rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;
-  color:var(--muted);cursor:pointer;user-select:none;
-}
-.alert-text{
-  white-space:pre-wrap;font-family:inherit;font-size:.8rem;line-height:1.55;
-  color:var(--text);margin:.5rem 0 0;
-}
-.alert-map{
-  height:320px;margin-top:.5rem;border-radius:.4rem;
-  border:1px solid var(--border);background:var(--bg);
-}
-.leaflet-container{background:var(--bg)}
-.radar-ctl{
-  display:flex;align-items:center;gap:.5rem;margin-top:.4rem;
-  padding:.3rem .5rem;background:var(--surface);
-  border:1px solid var(--border);border-radius:.4rem;
-}
-.radar-play{
-  background:none;border:1px solid var(--border);color:var(--text);
-  width:1.7rem;height:1.7rem;border-radius:.25rem;font-size:.7rem;
-  cursor:pointer;padding:0;flex-shrink:0;line-height:1;
-}
-.radar-play:hover{background:var(--border)}
-.radar-slider{flex:1 1 auto;min-width:4rem;cursor:pointer;accent-color:var(--p2)}
-.radar-time{font-size:.7rem;color:var(--muted);min-width:4.5rem;text-align:right;
-  font-variant-numeric:tabular-nums;white-space:nowrap}
-.radar-tag{
-  font-size:.55rem;font-weight:700;letter-spacing:.08em;color:#60a5fa;
-  border:1px solid #3b82f6;border-radius:.2rem;padding:.05rem .3rem;flex-shrink:0;
-}
-.home-pin{background:none;border:none}
-.home-pin svg{display:block;filter:drop-shadow(0 0 1px #fff) drop-shadow(0 0 1px #fff) drop-shadow(0 0 1px #fff)}
-audio{width:100%;margin-top:.6rem;height:2rem}
-.empty{
-  text-align:center;color:var(--muted);padding:2.5rem;
-  font-size:.85rem;border:1px dashed var(--border);border-radius:.5rem;
-}
-section{margin-bottom:2rem}
-.pagination{
-  display:flex;align-items:center;justify-content:center;
-  gap:.75rem;margin-top:.75rem;
-}
-.page-btn{
-  background:var(--surface);border:1px solid var(--border);color:var(--text);
-  padding:.3rem .75rem;border-radius:.25rem;font-size:.75rem;
-  cursor:pointer;font-family:inherit;
-}
-.page-btn:hover:not(:disabled){background:var(--border)}
-.page-btn:disabled{opacity:.3;cursor:default}
-.page-info{font-size:.7rem;color:var(--muted)}
-.live-player{
-  background:var(--surface);border:1px solid var(--border);border-radius:.5rem;
-  padding:.75rem 1rem;margin-bottom:1.5rem;
-  display:flex;align-items:center;gap:1rem;
-}
-.live-dot{
-  width:.5rem;height:.5rem;border-radius:50%;
-  background:var(--muted);flex-shrink:0;
-}
-.live-dot.connected{background:#22c55e;animation:pulse 2s infinite}
-.live-label{font-size:.65rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);flex-shrink:0}
-.live-player audio{flex:1;height:2rem;min-width:0}
-.notif-bar{
-  background:var(--surface);border:1px solid var(--border);border-radius:.5rem;
-  padding:.75rem 1rem;margin-bottom:.75rem;
-  display:flex;align-items:center;gap:.75rem;
-}
-.notif-dot{width:.5rem;height:.5rem;border-radius:50%;background:var(--muted);flex-shrink:0}
-.notif-dot.active{background:#22c55e;animation:pulse 2s infinite}
-.notif-dot.denied{background:var(--p5)}
-.notif-sel{
-  background:var(--bg);border:1px solid var(--border);color:var(--text);
-  padding:.2rem .5rem;border-radius:.25rem;font-size:.7rem;font-family:inherit;cursor:pointer;
-}
-.notif-btn{
-  background:var(--surface);border:1px solid var(--border);color:var(--text);
-  padding:.3rem .75rem;border-radius:.25rem;font-size:.7rem;
-  cursor:pointer;font-family:inherit;margin-left:auto;
-}
-.notif-btn:hover:not(:disabled){background:var(--border)}
-.notif-btn:disabled{opacity:.4;cursor:default}
-.notif-toggle{
-  background:none;border:1px solid var(--border);color:var(--muted);
-  width:1.5rem;height:1.5rem;border-radius:.25rem;
-  font-size:.65rem;cursor:pointer;padding:0;flex-shrink:0;
-}
-.notif-toggle:hover{background:var(--border);color:var(--text)}
-.notif-panel{
-  background:var(--surface);border:1px solid var(--border);border-radius:.5rem;
-  padding:1rem 1.25rem;margin-bottom:.75rem;
-}
-.notif-groups{
-  display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:1rem 1.5rem;
-}
-.notif-group-label{
-  font-size:.6rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;
-  color:var(--muted);margin-bottom:.4rem;
-}
-.notif-code{
-  display:flex;align-items:baseline;gap:.35rem;
-  font-size:.72rem;color:var(--text);margin-bottom:.18rem;cursor:pointer;
-  line-height:1.3;
-}
-.notif-code input{cursor:pointer;flex-shrink:0;margin-top:.1rem}
-.notif-code span{font-family:monospace;color:var(--muted);font-size:.65rem;flex-shrink:0}
-.site-footer{
-  margin-top:2rem;padding-top:1rem;border-top:1px solid var(--border);
-  text-align:center;font-size:.7rem;color:var(--muted);
-}
-</style>
-</head>
-<body>
-<header>
-  <div class="header-brand">
-    <img src="__BASE__/icons/logo.png" alt="NOAA Weather Radio All Hazards" class="nwr-logo">
-    <div>
-      <div class="header-title">__TITLE__</div>
-      <div class="header-subtitle">__SUBTITLE__</div>
-    </div>
-  </div>
-  <div class="header-right">
-    <div class="status-chips" id="src-health"></div>
-    <button class="theme-toggle" id="theme-toggle" type="button"
-            title="Theme: auto / light / dark" onclick="cycleTheme()">◐</button>
-  </div>
-</header>
-
-__LIVE_PLAYER__
-
-<div class="notif-bar" id="notif-bar" style="display:none">
-  <div class="notif-dot" id="notif-dot"></div>
-  <span class="live-label">Notifications</span>
-  <select id="notif-priority" class="notif-sel" style="display:none" onchange="updatePriority()">
-    <option value="2">All alerts</option>
-    <option value="3" selected>Moderate and above</option>
-    <option value="4">High and above</option>
-    <option value="5">Critical only</option>
-    <option value="custom">Custom…</option>
-  </select>
-  <button id="notif-toggle" class="notif-toggle" style="display:none" onclick="toggleCustomPanel()">▾</button>
-  <button id="notif-btn" class="notif-btn">Enable</button>
-</div>
-<div id="notif-panel" class="notif-panel" style="display:none">
-  <div class="notif-groups" id="notif-groups"></div>
-</div>
-
-<section id="active-section">
-  <div class="section-label" style="display:flex;align-items:center;justify-content:space-between;gap:1rem">
-    <span>Active Alerts</span>
-    <span class="updated" id="status">loading…</span>
-  </div>
-  <div id="active"></div>
-</section>
-
-<section>
-  <div class="section-label" style="display:flex;align-items:center;justify-content:space-between;gap:1rem">
-    <span>Alert History</span>
-    <div class="history-controls">
-      <label class="ctrl-toggle">
-        <input type="checkbox" id="hide-rwt" onchange="onHideRwtChange(this)"> Hide test alerts
-      </label>
-      <button class="page-btn test-btn" id="test-btn" onclick="sendTestAlert(this)" title="Inject a demo alert through the full pipeline">Send test alert</button>
-    </div>
-  </div>
-  <div class="filter-bar">
-    <input type="search" id="hist-search" class="filter-input" autocomplete="off"
-           placeholder="Search event, headline, or text…" oninput="onFilterChange()">
-    <select id="hist-priority" class="filter-sel" onchange="onFilterChange()" title="Filter by priority">
-      <option value="">All priorities</option>
-      <option value="CRITICAL">Critical</option>
-      <option value="HIGH">High</option>
-      <option value="MODERATE">Moderate</option>
-      <option value="LOW">Low</option>
-    </select>
-    <span class="filter-count" id="hist-count"></span>
-  </div>
-  <div id="history"></div>
-</section>
-
-<script>
-const APP_BASE = window.APP_BASE || '';
-const esc = s => String(s ?? '')
-  .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-
-const PC = p => p >= 5 ? 'p5' : p === 4 ? 'p4' : p === 3 ? 'p3' : 'p2';
-const PL = p => p >= 5 ? 'CRITICAL' : p === 4 ? 'HIGH' : p === 3 ? 'MODERATE' : 'LOW';
-
-function fmtTime(ts) {
-  return new Date(ts * 1000).toLocaleString();
-}
-
-// Local wall-clock h:mm, shared by the alert time range and the radar timeline.
-function fmtClock(ts) {
-  return new Date(ts * 1000).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
-}
-
-function fmtTimeRange(alertTime, expiresAt) {
-  const fmtDate = ts => new Date(ts * 1000).toLocaleDateString([], {month:'short', day:'numeric'});
-  const fmtT    = fmtClock;
-  const a = new Date(alertTime * 1000);
-  const issued = `${fmtDate(alertTime)}, ${fmtT(alertTime)}`;
-  if (!expiresAt) return issued;
-  const e = new Date(expiresAt * 1000);
-  const end = a.toDateString() === e.toDateString()
-    ? fmtT(expiresAt)
-    : `${fmtDate(expiresAt)}, ${fmtT(expiresAt)}`;
-  return `${issued} – ${end}`;
-}
-
-function fmtCountdown(expiresAt) {
-  const secs = Math.round(expiresAt - Date.now() / 1000);
-  if (secs <= 0) return 'expiring…';
-  const d = Math.floor(secs / 86400);
-  const h = Math.floor((secs % 86400) / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  const parts = [];
-  if (d > 0) parts.push(`${d}d`);
-  if (h > 0) parts.push(`${h}h`);
-  if (m > 0) parts.push(`${m}m`);
-  if (s > 0 || parts.length === 0) parts.push(`${s}s`);
-  return `expires in ${parts.join(' ')}`;
-}
-
-function audioHtml(a) {
-  if (!a.audio_file) return '';
-  return `<audio controls src="${APP_BASE}/audio/${esc(a.id)}.wav"></audio>`;
-}
-
-function fmtRecvTime(ts) {
-  // h:mm:ss tt, e.g. "3:04:09 PM" — for ordering sources by arrival.
-  return new Date(ts * 1000).toLocaleTimeString([],
-    {hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true});
-}
-
-function srcBadges(a) {
-  let obj = {};
-  try { obj = JSON.parse(a.sources || '{}'); } catch(_) {}
-  // Earliest-received source first, so chip order matches arrival order.
-  let srcs = Object.entries(obj)
-    .map(([s, ts]) => [s, Number(ts)])
-    .sort((x, y) => x[1] - y[1]);
-  if (a.is_test) srcs.push(['test', null]);
-  const lbl = {radio: 'RADIO', nwws: 'NWWS', api: 'API', test: 'TEST'};
-  return srcs.map(([s, ts]) => {
-    const tip = ts ? ` title="received ${esc(fmtRecvTime(ts))}"` : '';
-    return `<span class="src-badge src-${esc(s)}"${tip}>${lbl[s] || esc(s).toUpperCase()}</span>`;
-  }).join('');
-}
-
-function technicalHtml(a) {
-  // SAME/EEE header fields — technical, shown at the bottom of the full text.
-  const rows = [];
-  if (a.eee) rows.push(`<div class="eee">EEE: ${esc(a.eee)}</div>`);
-  // header_message is the raw SAME header for radio; for rich sources it falls
-  // back to the event name, which the card already shows — skip that duplicate.
-  const hdr = (a.header_message || '').trim();
-  if (hdr && hdr.toLowerCase() !== (a.event_name || '').trim().toLowerCase()) {
-    rows.push(`<div class="header-msg">${esc(hdr)}</div>`);
-  }
-  const badges = srcBadges(a);
-  if (badges) rows.push(`<div class="src-badges">${badges}</div>`);
-  return rows.length ? `<div class="alert-technical">${rows.join('')}</div>` : '';
-}
-
-function headlineHtml(a) {
-  const headline = (a.headline || '').trim();
-  const headDiv  = headline ? `<div class="headline">${esc(headline)}</div>` : '';
-  const areasDiv = a.areas ? `<div class="areas-line">${esc(a.areas)}</div>` : '';
-  return headDiv + areasDiv;
-}
-
-function detailsHtml(a) {
-  const head = headlineHtml(a);
-  const tech = technicalHtml(a);
-  let body = '';
-  if (a.description) {
-    const instr = a.instruction
-      ? '\n\nPRECAUTIONARY/PREPAREDNESS ACTIONS:\n\n' + a.instruction : '';
-    body = `<details class="alert-details" data-fulltext="${esc(a.id)}">` +
-           `<summary>Full alert text</summary>` +
-           `<pre class="alert-text">${esc(a.description + instr)}</pre>` +
-           tech + `</details>`;
-  } else {
-    // No full text panel — keep the technical header visible inline.
-    body = tech;
-  }
-  return head + body;
-}
-
-function voiceHtml(a) {
-  // Legacy rows (pre-rearchitecture) may carry a whisper transcript
-  const legacy = a.transcript ? `<div class="transcript">${esc(a.transcript)}</div>` : '';
-  if (!a.audio_file && !legacy) return '';
-  return `<div class="transcript-wrap">
-    <div class="transcript-label">Broadcast Recording</div>
-    ${legacy}${audioHtml(a)}
-  </div>`;
-}
-
-// ── Per-alert maps (Leaflet over the local tile cache) ───────────────────────
-const PRIORITY_HEX = {5: '#dc2626', 4: '#ea580c', 3: '#ca8a04', 2: '#2563eb', 1: '#64748b'};
-let _maps = {};       // alert id → L.map
-let _mapMeta = {zoom_min: 6, zoom_max: 11, ready: true};
-
-function mapHtml(a, active) {
-  if (typeof L === 'undefined') return '';
-  if (!a.geometry && !a.fips && !a.ugc) return '';
-  // Active alerts show their map expanded by default; history stays collapsed.
-  return `<details class="alert-details" data-mapdetails="${esc(a.id)}"${active ? ' open' : ''}
-            ontoggle="if(this.open) initAlertMap('${esc(a.id)}')">
-    <summary>Map</summary><div class="alert-map" id="map-${esc(a.id)}"></div>
-  </details>`;
-}
-
-function initOpenMaps() {
-  // <details open> rendered from a string never fires ontoggle, so initialize
-  // any already-open map panels (default-open active alerts) explicitly.
-  document.querySelectorAll('details[data-mapdetails][open]')
-    .forEach(d => initAlertMap(d.dataset.mapdetails));
-}
-
-async function initAlertMap(id) {
-  if (_maps[id]) { _maps[id].invalidateSize(); return; }
-  const a = allAlerts.find(x => x.id === id);
-  const el = document.getElementById('map-' + id);
-  if (!a || !el) return;
-
-  let geojson = null;
-  if (a.geometry) {
-    try { geojson = JSON.parse(a.geometry); } catch(_) {}
-  }
-  if (!geojson) {
-    const keys = [];
-    try { keys.push(...JSON.parse(a.fips || '[]')); } catch(_) {}
-    try { keys.push(...JSON.parse(a.ugc || '[]').filter(u => u[2] === 'Z')); } catch(_) {}
-    if (keys.length) {
-      try {
-        const r = await fetch(APP_BASE + '/api/zonegeo?fips=' + encodeURIComponent(keys.join(',')));
-        if (r.ok) {
-          const fc = await r.json();
-          if (fc.features.length) geojson = fc;
-        }
-      } catch(_) {}
-    }
-  }
-  if (!geojson) { el.innerHTML = '<div class="empty">No map data cached.</div>'; return; }
-
-  const map = L.map(el, {attributionControl: false, zoomSnap: 0.5});
-  L.tileLayer(APP_BASE + '/tiles/{z}/{x}/{y}.png', {
-    minZoom: Math.max(3, _mapMeta.zoom_min - 1),
-    maxZoom: _mapMeta.zoom_max + 2,
-    minNativeZoom: _mapMeta.zoom_min,
-    maxNativeZoom: _mapMeta.zoom_max,
-  }).addTo(map);
-  L.control.attribution({prefix: false})
-    .addAttribution('&copy; OpenStreetMap contributors').addTo(map);
-  const color = PRIORITY_HEX[a.priority] || PRIORITY_HEX[3];
-  const layer = L.geoJSON(geojson, {
-    style: {color: color, weight: 3, fillColor: color, fillOpacity: 0.25},
-  }).addTo(map);
-  map.fitBounds(layer.getBounds().pad(0.25));
-  _maps[id] = map;
-
-  addHomePin(map);
-  if (radarRelevant(a)) {
-    const active = !!(a.expires_at && a.expires_at > Date.now() / 1000);
-    setupRadar(id, a, map, el, active);
-  }
-}
-
-function saveOpenMaps() {
-  return Array.from(document.querySelectorAll('[data-mapdetails]'))
-    .filter(d => d.open).map(d => d.dataset.mapdetails);
-}
-
-function destroyMaps() {
-  Object.values(_radar).forEach(R => { try { clearTimeout(R.timer); } catch(_) {} });
-  _radar = {};
-  Object.values(_maps).forEach(m => { try { m.remove(); } catch(_) {} });
-  _maps = {};
-}
-
-function restoreOpenMaps(ids) {
-  ids.forEach(id => {
-    const d = document.querySelector(`[data-mapdetails="${CSS.escape(id)}"]`);
-    if (d) d.open = true;   // ontoggle fires initAlertMap
-  });
-}
-
-// Preserve which text/revision panels are expanded across an SSE re-render, so a
-// background update doesn't collapse the alert the user is reading. Keyed by a
-// data-<attr> holding the alert id.
-function saveOpenPanels(attr) {
-  return Array.from(document.querySelectorAll(`[data-${attr}]`))
-    .filter(d => d.open).map(d => d.dataset[attr]);
-}
-
-function restoreOpenPanels(attr, ids) {
-  ids.forEach(id => {
-    const d = document.querySelector(`[data-${attr}="${CSS.escape(id)}"]`);
-    if (d) d.open = true;
-  });
-}
-
-// ── Home-location pin ────────────────────────────────────────────────────────
-const RADAR = window.RADAR_CFG || {};
-const _BLANK_TILE =
-  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-
-function addHomePin(map) {
-  if (!RADAR.home) return;
-  const icon = L.divIcon({
-    className: 'home-pin',
-    html: '<svg viewBox="0 0 384 512" width="11" height="14">' +
-          '<path d="M172.268 501.67C26.97 291.031 0 269.413 0 192 0 85.961 ' +
-          '85.961 0 192 0s192 85.961 192 192c0 77.413-26.97 99.031-172.268 ' +
-          '309.67-9.535 13.774-29.93 13.773-39.464 0z" fill="#000"/></svg>',
-    iconSize: [11, 14], iconAnchor: [5.5, 14],
-  });
-  L.marker(RADAR.home, {icon, interactive: true, keyboard: false})
-    .bindTooltip('You are here').addTo(map);
-}
-
-// ── Animated radar overlay (IEM NEXRAD N0Q tiles; online enrichment) ──────────
-// Relevant for precip/convective events only; radar is blank for the rest.
-let _radar = {};   // alert id → {map, a, active, frames[], layers{}, idx, timer,
-                   //            playing, els}
-const _RADAR_RE =
-  /tornado|thunderstorm|flood|winter (storm|weather)|snow|blizzard|ice storm|sleet|squall|hurricane|tropical|storm surge|special (weather|marine)/i;
-
-function radarRelevant(a) {
-  if (!RADAR.enabled || !RADAR.tile) return false;
-  const n = a.event_name || '';
-  if (/coastal flood|lakeshore flood/i.test(n)) return false;   // tidal, not radar
-  if (/\bwatch\b/i.test(n)) return false;   // long-fuse "potential", not radar-driven
-  return _RADAR_RE.test(n);
-}
-
-function _stamp(t) {
-  const d = new Date(t * 1000), p = x => String(x).padStart(2, '0');
-  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}` +
-         `${p(d.getUTCHours())}${p(d.getUTCMinutes())}`;
-}
-
-// Build the list of 5-min frame epochs from event onset to its end. For active
-// alerts the end trails 'now' by the IEM publish latency; coarsen the step (in
-// whole 5-min multiples, so frames stay on valid IEM slots) if the count would
-// exceed maxFrames. We always reach back at least lookbackMin before the end so
-// a just-issued alert (onset ≈ now) still animates instead of showing a single
-// static frame. While an alert is live it always spans its whole life (onset →
-// now), so radar grows with the event. Once it's finished history, a very long
-// event (e.g. a day-plus flood warning) is capped to a trailing maxSpanHours
-// window before the end, so the loop stays a smooth, recent 5-min cadence
-// instead of a coarse slideshow across the whole duration.
-function radarFrames(a, active) {
-  const base = (RADAR.stepMin || 5) * 60;
-  let end = active ? (Date.now() / 1000 - (RADAR.latencySec || 300))
-                   : (a.expires_at || a.alert_time);
-  let start = Math.floor((a.onset || a.alert_time) / base) * base;
-  const lookback = (RADAR.lookbackMin || 20) * 60;
-  start = Math.min(start, Math.floor((end - lookback) / base) * base);
-  if (!active) {
-    const maxSpan = (RADAR.maxSpanHours || 2) * 3600;
-    start = Math.max(start, Math.floor((end - maxSpan) / base) * base);
-  }
-  end = Math.max(end, start);
-  let step = base;
-  const max = RADAR.maxFrames || 24;
-  if ((end - start) / step + 1 > max) {
-    step = Math.ceil(((end - start) / base + 1) / max) * base;
-  }
-  const frames = [];
-  for (let t = start; t <= end + 1; t += step) frames.push(t);
-  if (!frames.length) frames.push(start);
-  return frames;
-}
-
-function _radarLayer(R, t) {
-  const key = _stamp(t);
-  if (R.layers[key]) return R.layers[key];
-  const lyr = L.tileLayer(RADAR.tile.replace('{stamp}', key), {
-    opacity: 0, zIndex: 5,
-    maxNativeZoom: _mapMeta.zoom_max, maxZoom: _mapMeta.zoom_max + 2,
-    errorTileUrl: _BLANK_TILE,
-  });
-  lyr._radLoaded = false;
-  lyr.on('load', () => { lyr._radLoaded = true; });
-  lyr.addTo(R.map);
-  R.layers[key] = lyr;
-  return lyr;
-}
-
-function radarShow(R, i) {
-  R.idx = (i % R.frames.length + R.frames.length) % R.frames.length;
-  const t = R.frames[R.idx];
-  const cur = _radarLayer(R, t);
-
-  const reveal = () => {
-    Object.values(R.layers).forEach(l => { if (l !== cur) l.setOpacity(0); });
-    cur.setOpacity(RADAR.opacity ?? 0.75);   // ?? so a deliberate 0 is honored
-  };
-  // First-cycle anti-strobe: hold the prior (loaded) frame on screen until this
-  // frame's tiles are actually in, then swap. Once cached, reveal is immediate.
-  if (cur._radLoaded) reveal();
-  else cur.once('load', () => { if (R.frames[R.idx] === t) reveal(); });
-
-  if (R.els.time)   R.els.time.textContent = fmtClock(t);
-  if (R.els.slider) { R.els.slider.max = R.frames.length - 1; R.els.slider.value = R.idx; }
-}
-
-function radarTick(R) {
-  const wasLast = R.idx === R.frames.length - 1;
-  radarShow(R, R.idx + 1);
-  _radarLayer(R, R.frames[(R.idx + 1) % R.frames.length]);  // prefetch only while playing
-  const delay = wasLast ? (RADAR.dwellMs || 1400) : (RADAR.frameMs || 450);
-  R.timer = setTimeout(() => radarTick(R), delay);
-}
-
-function radarPlay(R) {
-  R.playing = true;
-  if (R.els.btn) R.els.btn.textContent = '⏸';
-  clearTimeout(R.timer);
-  radarTick(R);
-}
-
-function radarPause(R) {
-  R.playing = false;
-  if (R.els.btn) R.els.btn.textContent = '▶';
-  clearTimeout(R.timer);
-}
-
-function setupRadar(id, a, map, mapEl, active) {
-  const R = {map, a, active, frames: radarFrames(a, active), layers: {},
-             idx: 0, timer: null, playing: false, els: {}};
-
-  // Control bar inserted directly below the map.
-  const bar = document.createElement('div');
-  bar.className = 'radar-ctl';
-  bar.innerHTML =
-    '<button class="radar-play" type="button" aria-label="Play/pause radar">⏸</button>' +
-    `<input type="range" class="radar-slider" min="0" max="${R.frames.length - 1}" value="0">` +
-    '<span class="radar-time"></span><span class="radar-tag">RADAR</span>';
-  mapEl.insertAdjacentElement('afterend', bar);
-  R.els = {
-    btn:    bar.querySelector('.radar-play'),
-    slider: bar.querySelector('.radar-slider'),
-    time:   bar.querySelector('.radar-time'),
-  };
-  R.els.btn.addEventListener('click', () => R.playing ? radarPause(R) : radarPlay(R));
-  R.els.slider.addEventListener('input', e => {
-    radarPause(R);
-    radarShow(R, Number(e.target.value));
-  });
-
-  _radar[id] = R;
-  radarShow(R, R.frames.length - 1);   // newest frame first
-  radarPlay(R);
-}
-
-// Drop cached tile layers whose frame is no longer in the window (the step
-// coarsens as an active event grows, orphaning earlier stamps).
-function _pruneRadarLayers(R) {
-  const keep = new Set(R.frames.map(_stamp));
-  for (const [k, l] of Object.entries(R.layers)) {
-    if (!keep.has(k)) { try { R.map.removeLayer(l); } catch(_) {} delete R.layers[k]; }
-  }
-}
-
-// Active events: append newly published frames (~every 5 min) so the loop keeps
-// up with the storm. Expired alerts keep a fixed window and just replay.
-function radarExtend() {
-  Object.values(_radar).forEach(R => {
-    if (!R.active) return;
-    const f = radarFrames(R.a, true);
-    if (f.length > R.frames.length) {
-      R.frames = f;
-      if (R.els.slider) R.els.slider.max = f.length - 1;
-      _pruneRadarLayers(R);
-    }
-  });
-}
-// Only run the extend ticker where radar can actually appear.
-if (RADAR.enabled && RADAR.tile) setInterval(radarExtend, 60000);
-
-const _REV_LABEL = {headline: 'headline', description: 'alert text',
-  instruction: 'instructions', geometry: 'warning area', severity: 'severity'};
-
-function updatedBadge(a) {
-  const n = a.update_count || 0;
-  if (!n) return '';
-  const when = a.updated_at ? `Last updated ${fmtTime(a.updated_at)}` : 'Updated';
-  return `<span class="updated-badge" title="${esc(when)} · ${n} update${n === 1 ? '' : 's'}">` +
-         `UPDATED${n > 1 ? ' ×' + n : ''}</span>`;
-}
-
-// Collapsed history of prior versions; each snapshot holds the values that were
-// replaced, so we can show what the alert said before each revision.
-function revisionsHtml(a) {
-  let revs = [];
-  try { revs = JSON.parse(a.revisions || '[]'); } catch(_) {}
-  if (!revs.length) return '';
-  const entries = revs.slice().reverse().map(r => {
-    const changed = Object.keys(_REV_LABEL).filter(k => k in r)
-      .map(k => _REV_LABEL[k]).join(', ');
-    const prior = (r.description || r.headline)
-      ? `<pre>${esc(r.description || r.headline)}</pre>` : '';
-    return `<div class="rev-entry">
-      <div class="rev-when">${esc(fmtTime(r.ts))}${r.action ? ' · ' + esc(r.action) : ''}</div>
-      <div class="rev-fields">Changed: ${esc(changed || '—')}</div>
-      ${prior}
-    </div>`;
-  }).join('');
-  return `<details class="revisions" data-revisions="${esc(a.id)}">
-    <summary>Revision history (${revs.length})</summary>${entries}
-  </details>`;
-}
-
-function card(a, active) {
-  const pc = PC(a.priority);
-  const activeBadge = active
-    ? `<span class="active-badge">ACTIVE</span>` : '';
-  // Active alerts show a live countdown; history rows already carry the
-  // expiry time in the time-range header, so no redundant "Expired" line.
-  const countdown = active && a.expires_at
-    ? `<div class="expires" data-expires="${a.expires_at}">${fmtCountdown(a.expires_at)}</div>`
-    : '';
-  return `
-  <div class="card ${pc}${active ? ' active' : ''}${a.is_test ? ' test' : ''}">
-    <div class="card-header">
-      <span class="event-name">
-        <span class="badge">${PL(a.priority)}</span>${esc(a.event_name)}${activeBadge}${updatedBadge(a)}
-      </span>
-      <span class="card-meta">${fmtTimeRange(a.alert_time, a.expires_at)}</span>
-    </div>
-    ${countdown}
-    ${detailsHtml(a)}
-    ${mapHtml(a, active)}
-    ${revisionsHtml(a)}
-    ${voiceHtml(a)}
-    ${ALLOW_DISMISS ? `<div class="card-footer">
-      <button class="dismiss-btn" data-id="${esc(a.id)}" onclick="dismissAlert(this)">Dismiss</button>
-    </div>` : ''}
-  </div>`;
-}
-
-async function dismissAlert(btn) {
-  const id = btn.dataset.id;
-  if (!confirm('Hide this alert from the dashboard?')) return;
-  btn.disabled = true;
-  try {
-    const r = await fetch(`${APP_BASE}/api/alerts/${encodeURIComponent(id)}/dismiss`,
-                          {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
-    if (!r.ok) {
-      btn.disabled = false;
-      alert(r.status === 403 ? 'Dismiss is disabled on this dashboard.'
-                             : 'Failed to dismiss alert.');
-      return;
-    }
-    // The SSE stream re-pushes the snapshot once the DB signal fires, but
-    // drop it from the local view immediately for a snappy response.
-    render(allAlerts.filter(a => a.id !== id));
-  } catch (_) {
-    btn.disabled = false;
-    alert('Failed to dismiss alert.');
-  }
-}
-
-function tickCountdowns() {
-  document.querySelectorAll('[data-expires]').forEach(el => {
-    el.textContent = fmtCountdown(parseFloat(el.dataset.expires));
-  });
-}
-
-let allAlerts = [];
-let hideTests = localStorage.getItem('hideTests') !== 'false';
-let historyPage = 0;
-const PAGE_SIZE = 3;
-
-// Test-category alerts: the demo "Send test alert" rows plus the weekly/monthly
-// test EAS products. "Hide test alerts" hides all of these and the send button.
-const TEST_EEE = new Set(__TEST_EEE__);
-const isTestAlert = a => !!a.is_test || TEST_EEE.has(a.eee);
-
-function applyTestUI() {
-  const btn = document.getElementById('test-btn');
-  if (btn) btn.style.display = hideTests ? 'none' : '';
-}
-
-function saveAudioStates() {
-  const states = {};
-  document.querySelectorAll('.card audio').forEach(el => {
-    if (el.currentTime > 0) states[el.src] = {t: el.currentTime, paused: el.paused};
-  });
-  return states;
-}
-
-function restoreAudioStates(states) {
-  if (!Object.keys(states).length) return;
-  document.querySelectorAll('.card audio').forEach(el => {
-    const s = states[el.src];
-    if (!s) return;
-    el.addEventListener('loadedmetadata', () => {
-      el.currentTime = s.t;
-      if (!s.paused) el.play().catch(() => {});
-    }, {once: true});
-    el.load();
-  });
-}
-
-// History = expired (or never-expiring) rows, after the hide-tests toggle and
-// the search/priority/source filter bar. render() and changePage() share this
-// so the visible page always matches the active filters.
-function getHistory() {
-  const now = Date.now() / 1000;
-  let list = hideTests ? allAlerts.filter(a => !isTestAlert(a)) : allAlerts;
-  list = list.filter(a => !a.expires_at || a.expires_at <= now);
-  return applyHistoryFilters(list);
-}
-
-function applyHistoryFilters(list) {
-  const q   = (document.getElementById('hist-search')   || {}).value || '';
-  const pri = (document.getElementById('hist-priority') || {}).value || '';
-  const needle = q.trim().toLowerCase();
-  return list.filter(a => {
-    if (pri && PL(a.priority) !== pri) return false;
-    if (needle) {
-      const hay = [a.event_name, a.headline, a.description, a.instruction,
-                   a.header_message].filter(Boolean).join(' ').toLowerCase();
-      if (!hay.includes(needle)) return false;
-    }
-    return true;
-  });
-}
-
-function renderHistory(history) {
-  const total = Math.max(1, Math.ceil(history.length / PAGE_SIZE));
-  historyPage = Math.min(historyPage, total - 1);
-  const slice = history.slice(historyPage * PAGE_SIZE, (historyPage + 1) * PAGE_SIZE);
-
-  const countEl = document.getElementById('hist-count');
-  if (countEl) countEl.textContent = history.length
-    ? `${history.length} alert${history.length === 1 ? '' : 's'}` : '';
-
-  let html = slice.length
-    ? slice.map(a => card(a, false)).join('')
-    : `<div class="empty">${filtersActive()
-        ? 'No alerts match your filters.' : 'No historical alerts yet.'}</div>`;
-
-  if (total > 1) {
-    html += `<div class="pagination">
-      <button class="page-btn" onclick="changePage(-1)" ${historyPage === 0 ? 'disabled' : ''}>&#8592; Prev</button>
-      <span class="page-info">Page ${historyPage + 1} of ${total}</span>
-      <button class="page-btn" onclick="changePage(1)" ${historyPage >= total - 1 ? 'disabled' : ''}>Next &#8594;</button>
-    </div>`;
-  }
-
-  document.getElementById('history').innerHTML = html;
-}
-
-function changePage(delta) {
-  historyPage += delta;
-  const saved = saveAudioStates();
-  renderHistory(getHistory());
-  restoreAudioStates(saved);
-}
-
-function filtersActive() {
-  return FILTER_IDS.some(id => {
-    const el = document.getElementById(id);
-    return el && el.value.trim();
-  });
-}
-
-const FILTER_IDS = ['hist-search', 'hist-priority'];
-
-function onFilterChange() {
-  historyPage = 0;   // a narrower result set shouldn't strand you on a gone page
-  saveFilters();
-  const saved = saveAudioStates();
-  renderHistory(getHistory());
-  restoreAudioStates(saved);
-}
-
-function saveFilters() {
-  const vals = {};
-  FILTER_IDS.forEach(id => { vals[id] = (document.getElementById(id) || {}).value || ''; });
-  localStorage.setItem('histFilters', JSON.stringify(vals));
-}
-
-function restoreFilters() {
-  let vals = {};
-  try { vals = JSON.parse(localStorage.getItem('histFilters') || '{}'); } catch(_) {}
-  FILTER_IDS.forEach(id => {
-    const el = document.getElementById(id);
-    if (el && vals[id]) el.value = vals[id];
-  });
-}
-
-function onHideRwtChange(cb) {
-  hideTests = cb.checked;
-  localStorage.setItem('hideTests', hideTests);
-  render(allAlerts);
-}
-
-async function sendTestAlert(btn) {
-  if (!confirm('Send a test alert through the full pipeline? ' +
-               'This fires real notifications to all configured targets.')) return;
-  btn.disabled = true;
-  btn.textContent = 'Sending…';
-  try {
-    const r = await fetch(APP_BASE + '/api/test-alert',
-      {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
-    btn.textContent = r.ok ? 'Test sent ✓' : 'Failed';
-  } catch(_) {
-    btn.textContent = 'Failed';
-  }
-  setTimeout(() => { btn.textContent = 'Send test alert'; btn.disabled = false; }, 4000);
-}
-
-function render(alerts) {
-  allAlerts = alerts;
-  applyTestUI();
-  const now = Date.now() / 1000;
-  const vis = hideTests ? alerts.filter(a => !isTestAlert(a)) : alerts;
-  const active  = vis.filter(a => a.expires_at && a.expires_at > now);
-
-  const saved = saveAudioStates();
-  const openMaps = saveOpenMaps();
-  const openText = saveOpenPanels('fulltext');
-  const openRevs = saveOpenPanels('revisions');
-  destroyMaps();
-
-  document.getElementById('active').innerHTML = active.length
-    ? active.map(a => card(a, true)).join('')
-    : '<div class="empty">No active alerts.</div>';
-
-  renderHistory(getHistory());
-  restoreAudioStates(saved);
-  restoreOpenMaps(openMaps);
-  restoreOpenPanels('fulltext', openText);
-  restoreOpenPanels('revisions', openRevs);
-  initOpenMaps();   // active-alert maps render expanded by default
-}
-
-// Tick countdowns every second without hitting the server
-setInterval(tickCountdowns, 1000);
-
-// Status (frequency) — slow poll, changes rarely
-async function pollStatus() {
-  try {
-    const r = await fetch(APP_BASE + '/api/status');
-    if (r.ok) {
-      const st = await r.json();
-      renderSourceHealth(st);
-      if (st.map && st.map.zoom_max) _mapMeta = st.map;
-    }
-  } catch(_) {}
-  setTimeout(pollStatus, 30000);
-}
-
-function healthChip(cls, label, ok) {
-  // ● = working, ○ (dimmed) = enabled but not currently working
-  return `<span class="src-badge ${cls}" style="${ok ? '' : 'opacity:.4'}"` +
-         ` title="${ok ? 'online' : 'down'}">${esc(label)} ${ok ? '●' : '○'}</span>`;
-}
-
-function renderSourceHealth(st) {
-  const radio = st.radio || {};
-  const nwws  = st.nwws  || {};
-  const api   = st.api   || {};
-  const now = Date.now() / 1000;
-  const chips = [];
-  // Every *enabled* source gets a chip and shows its up/down state. The radio
-  // chip carries the tuned frequency while audio is flowing, else "RADIO".
-  if (radio.enabled) {
-    const ok = !!radio.alive;
-    const freq = st.frequency && st.frequency !== '—' ? `${st.frequency} MHz` : 'RADIO';
-    chips.push(healthChip('src-radio', ok ? freq : 'RADIO', ok));
-  }
-  if (nwws.enabled) {
-    chips.push(healthChip('src-nwws', 'NWWS', !!nwws.connected));
-  }
-  if (api.enabled) {
-    const ok = !!(api.last_success_ts && (now - api.last_success_ts) < 600);
-    chips.push(healthChip('src-api', 'API', ok));
-  }
-  document.getElementById('src-health').innerHTML = chips.join('');
-}
-
-// SSE — server pushes alert snapshots whenever the DB changes, so a loaded
-// page updates live with no refresh. The label shows the last push time.
-function setUpdated(text) {
-  document.getElementById('status').textContent = text;
-}
-function connectSSE() {
-  const es = new EventSource(APP_BASE + '/events');
-  es.onopen = () => setUpdated('live');
-  es.onmessage = (e) => {
-    render(JSON.parse(e.data));
-    setUpdated(`updated ${new Date().toLocaleTimeString()}`);
-  };
-  es.addEventListener('ping', () => {
-    // keep-alive proves the stream is live even when nothing has changed
-    const cur = document.getElementById('status').textContent;
-    if (cur === 'live' || cur === 'loading…') setUpdated('live');
-  });
-  es.onerror = () => setUpdated('reconnecting…');
-}
-
-// ── Web Push ──────────────────────────────────────────────────────────────────
-const EAS_GROUPS = __EVENT_GROUPS__;
-
-let _swReg = null;
-
-function _b64ToUint8(b64) {
-  const pad = '='.repeat((4 - b64.length % 4) % 4);
-  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
-  return Uint8Array.from(raw, c => c.charCodeAt(0));
-}
-
-function _buildEventGrid(checkedCodes) {
-  document.getElementById('notif-groups').innerHTML = EAS_GROUPS.map(([group, codes]) =>
-    `<div><div class="notif-group-label">${group}</div>` +
-    codes.map(([code, name]) =>
-      `<label class="notif-code"><input type="checkbox" value="${code}"` +
-      (checkedCodes && checkedCodes.includes(code) ? ' checked' : '') +
-      ` onchange="_saveCustomCodes()"><span>${code}</span> ${name}</label>`
-    ).join('') + '</div>'
-  ).join('');
-}
-
-async function _saveCustomCodes() {
-  const sub = await _swReg.pushManager.getSubscription();
-  if (!sub) return;
-  const codes = Array.from(document.querySelectorAll('#notif-groups input:checked')).map(el => el.value);
-  await fetch(APP_BASE + '/push/subscribe', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({subscription: sub.toJSON(), eventCodes: codes}),
-  });
-}
-
-function toggleCustomPanel() {
-  const panel  = document.getElementById('notif-panel');
-  const toggle = document.getElementById('notif-toggle');
-  const opening = panel.style.display === 'none';
-  panel.style.display  = opening ? '' : 'none';
-  toggle.textContent   = opening ? '▴' : '▾';
-}
-
-async function _restorePrefs(sub) {
-  try {
-    const r = await fetch(APP_BASE + '/push/info?endpoint=' + encodeURIComponent(sub.endpoint));
-    if (!r.ok) return;
-    const {minPriority, eventCodes} = await r.json();
-    const sel    = document.getElementById('notif-priority');
-    const panel  = document.getElementById('notif-panel');
-    const toggle = document.getElementById('notif-toggle');
-    if (eventCodes !== null) {
-      sel.value = 'custom';
-      _buildEventGrid(eventCodes);
-      panel.style.display  = 'none';   // start collapsed — codes already saved
-      toggle.style.display = '';
-      toggle.textContent   = '▾';
-    } else {
-      sel.value            = String(minPriority || 3);
-      panel.style.display  = 'none';
-      toggle.style.display = 'none';
-    }
-  } catch(_) {}
-}
-
-const PUSH_ENABLED = __PUSH_ENABLED__;
-const ALLOW_DISMISS = __ALLOW_DISMISS__;
-
-async function initPush() {
-  if (!PUSH_ENABLED) return;   // disabled via WEB_PUSH_ENABLED
-  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
-  try {
-    _swReg = await navigator.serviceWorker.ready;
-    document.getElementById('notif-bar').style.display = '';
-    await _refreshPushUI();
-  } catch(_) {}
-}
-
-async function _refreshPushUI() {
-  const sub   = await _swReg.pushManager.getSubscription();
-  const perm  = Notification.permission;
-  const dot   = document.getElementById('notif-dot');
-  const btn   = document.getElementById('notif-btn');
-  const sel   = document.getElementById('notif-priority');
-  const panel = document.getElementById('notif-panel');
-  dot.className = 'notif-dot';
-  if (perm === 'denied') {
-    dot.classList.add('denied');
-    btn.textContent = 'Blocked in browser';
-    btn.disabled = true;
-    sel.style.display = 'none';
-    panel.style.display = 'none';
-  } else if (sub) {
-    dot.classList.add('active');
-    btn.textContent = 'Disable';
-    btn.disabled = false;
-    btn.onclick = _disablePush;
-    sel.style.display = '';
-    await _restorePrefs(sub);
-  } else {
-    btn.textContent = 'Enable';
-    btn.disabled = false;
-    btn.onclick = _enablePush;
-    sel.style.display = 'none';
-    panel.style.display = 'none';
-  }
-}
-
-async function _enablePush() {
-  const perm = await Notification.requestPermission();
-  if (perm !== 'granted') { await _refreshPushUI(); return; }
-  const {key} = await fetch(APP_BASE + '/push/vapid-public-key').then(r => r.json());
-  const sub = await _swReg.pushManager.subscribe({
-    userVisibleOnly: true,
-    applicationServerKey: _b64ToUint8(key),
-  });
-  await fetch(APP_BASE + '/push/subscribe', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({subscription: sub.toJSON(), minPriority: 3}),
-  });
-  await _refreshPushUI();
-}
-
-async function _disablePush() {
-  const sub = await _swReg.pushManager.getSubscription();
-  if (sub) {
-    await fetch(APP_BASE + '/push/unsubscribe', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({endpoint: sub.endpoint}),
-    });
-    await sub.unsubscribe();
-  }
-  document.getElementById('notif-panel').style.display = 'none';
-  await _refreshPushUI();
-}
-
-async function updatePriority() {
-  const val    = document.getElementById('notif-priority').value;
-  const panel  = document.getElementById('notif-panel');
-  const toggle = document.getElementById('notif-toggle');
-  if (val === 'custom') {
-    if (!document.getElementById('notif-groups').children.length) _buildEventGrid(null);
-    panel.style.display  = '';
-    toggle.style.display = '';
-    toggle.textContent   = '▴';
-    return;  // each checkbox saves itself via onchange
-  }
-  panel.style.display  = 'none';
-  toggle.style.display = 'none';
-  const sub = await _swReg.pushManager.getSubscription();
-  if (!sub) return;
-  await fetch(APP_BASE + '/push/subscribe', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({subscription: sub.toJSON(), minPriority: parseInt(val), eventCodes: null}),
-  });
-}
-
-// ── Light / dark theme (auto = follow OS, then light, then dark) ─────────────
-const THEME_ORDER = ['auto', 'light', 'dark'];
-const THEME_ICON  = {auto: '◐', light: '☀', dark: '☾'};
-
-function currentTheme() {
-  return localStorage.getItem('theme') || 'auto';
-}
-function applyTheme(t) {
-  if (t === 'auto') document.documentElement.removeAttribute('data-theme');
-  else document.documentElement.setAttribute('data-theme', t);
-  localStorage.setItem('theme', t);
-  refreshThemeBtn();
-}
-function refreshThemeBtn() {
-  const t   = currentTheme();
-  const btn = document.getElementById('theme-toggle');
-  if (!btn) return;
-  btn.textContent = THEME_ICON[t];
-  btn.title = `Theme: ${t} (click to change)`;
-}
-function cycleTheme() {
-  const next = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme()) + 1) % THEME_ORDER.length];
-  applyTheme(next);
-}
-refreshThemeBtn();
-
-document.getElementById('hide-rwt').checked = hideTests;
-restoreFilters();
-applyTestUI();
-pollStatus();
-connectSSE();
-initPush();
-
-// Live radio — green dot while playing, auto-reconnect on stream end
-(function() {
-  const audio = document.getElementById('live-audio');
-  const dot   = document.getElementById('live-dot');
-  if (!audio) return;   // Live Radio player omitted (RADIO_ENABLED=false)
-
-  audio.addEventListener('playing', () => dot.classList.add('connected'));
-  audio.addEventListener('pause',   () => dot.classList.remove('connected'));
-  audio.addEventListener('ended',   reconnect);
-  audio.addEventListener('error',   () => { dot.classList.remove('connected'); setTimeout(reconnect, 5000); });
-
-  function reconnect() {
-    if (audio.paused) return;           // user paused — don't restart
-    dot.classList.remove('connected');
-    audio.src = APP_BASE + '/stream?' + Date.now(); // cache-bust so browser re-fetches
-    audio.play().catch(() => {});
-  }
-})();
-</script>
-<script>
-if ('serviceWorker' in navigator) {
-  const b = window.APP_BASE || '';
-  navigator.serviceWorker.register(b + '/sw.js', {scope: b + '/'});
-}
-</script>
-<footer class="site-footer">__FOOTER__</footer>
-</body>
-</html>
-"""
-
-
-def _base_prefix():
-    """The reverse-proxy mount prefix (request.script_root) is injected raw into
-    HTML/JS; restrict it to URL-path-safe characters so a spoofed
-    X-Forwarded-Prefix (under TRUST_PROXY) cannot break out of the <script>
-    string or an attribute."""
-    return re.sub(r'[^A-Za-z0-9/_-]', '', request.script_root or '')
-
-
-def _json_for_script(obj):
-    """json.dumps for embedding inside an inline <script>; neutralizes a literal
-    </script> (and <!--) so a config value can't terminate the script element."""
-    return json.dumps(obj).replace('</', '<\\/').replace('<!--', '<\\!--')
-
 
 def _notifiable_event_groups():
-    """Event groups for the web push picker, limited to codes the global
-    NOTIFY_EVENT_CODES gate actually lets through (empty gate = all). A code
-    absent from the gate can never web-push, so offering it in the
-    per-subscription picker is misleading — e.g. the broadcast test codes,
-    which are excluded from the default gate."""
-    import config as cfg
+    """Event groups for the web push picker, limited to codes NOTIFY_EVENT_CODES allows."""
     allowed = cfg.notify_event_codes()
     if not allowed:
         return cfg.event_groups_display()
@@ -1592,23 +277,556 @@ def _notifiable_event_groups():
     return out
 
 
+def _safe_next_url(raw_next: str) -> str:
+    """Restrict post-login redirects to same-origin relative paths."""
+    base = _base_prefix()
+    default = base + '/'
+    cand = (raw_next or '').strip()
+    if not cand:
+        return default
+    if not cand.startswith('/') or cand.startswith('//') or cand.startswith('/\\'):
+        return default
+    if any(ord(ch) < 32 for ch in cand):
+        return default
+    if base and not cand.startswith(base + '/') and cand != base:
+        return base + cand
+    return cand
+
+
+def _oidc_redirect_uri() -> str:
+    pub = cfg.env('PUBLIC_BASE_URL').strip().rstrip('/')
+    if pub:
+        return f'{pub}/auth/oidc/callback'
+    return request.url_root.rstrip('/') + '/auth/oidc/callback'
+
+
+def _set_session_cookie(resp, raw_token: str, ttl: int):
+    resp.set_cookie(
+        auth.SESSION_COOKIE,
+        raw_token,
+        max_age=ttl,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite='Lax',
+        path=_cookie_path(),
+    )
+
+
+def _clear_session_cookie(resp):
+    resp.delete_cookie(
+        auth.SESSION_COOKIE,
+        path=_cookie_path(),
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite='Lax',
+    )
+
+
+# ── Request hooks & auth decorators ───────────────────────────────────────────
+
+_PUBLIC_ENDPOINTS = frozenset({
+    'login',
+    'logout',
+    'setup',
+    'oidc_login',
+    'oidc_callback',
+    'auth_me',
+    'manifest',
+    'service_worker',
+    'icon',
+    'serve_static',
+})
+
+
+@app.before_request
+def _load_session_and_enforce_gate():
+    raw_token = request.cookies.get(auth.SESSION_COOKIE)
+    sess = auth.get_session(raw_token)
+    g.session = sess
+    g.user = sess['user'] if sess else None
+    g.csrf_token = sess['csrf_token'] if sess else ''
+
+    if not cfg.env_bool('AUTH_REQUIRE_LOGIN', False):
+        return None
+    if request.endpoint in _PUBLIC_ENDPOINTS:
+        return None
+    if g.user is not None:
+        return None
+
+    base = _base_prefix()
+    if request.method == 'GET' and (
+        request.endpoint == 'index'
+        or 'text/html' in (request.headers.get('Accept') or '')
+        and not request.path.startswith('/api/')
+        and request.endpoint not in ('events', 'audio_stream')
+    ):
+        if auth.needs_initial_setup():
+            return redirect(base + '/setup')
+        target = (base + request.full_path.rstrip('?')) if base else request.full_path.rstrip('?')
+        return redirect(f'{base}/login?next={quote(target, safe="/?=&")}')
+
+    return jsonify({'error': 'Authentication required'}), 401
+
+
+@app.after_request
+def _security_headers(resp):
+    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    resp.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    resp.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    if (request.endpoint in ('login', 'setup', 'oidc_login', 'oidc_callback', 'auth_me', 'admin_page')
+            or request.path.startswith('/api/admin/')):
+        resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+def _require_admin(fn):
+    """Require an authenticated admin session (for read-only admin GET routes)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if g.user is None:
+            return jsonify({'error': 'Authentication required'}), 401
+        if not g.user.get('is_admin'):
+            return jsonify({'error': 'Administrator privileges required'}), 403
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def _require_admin_csrf(fn):
+    """Require an authenticated admin session and a valid per-session CSRF token."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if g.user is None:
+            return jsonify({'error': 'Authentication required'}), 401
+        if not g.user.get('is_admin'):
+            return jsonify({'error': 'Administrator privileges required'}), 403
+        provided = (
+            request.headers.get('X-CSRF-Token')
+            or request.form.get('csrf_token')
+            or ((request.get_json(silent=True) or {}).get('csrf_token')
+                if request.is_json else None)
+        )
+        if not auth.verify_csrf(g.csrf_token, provided):
+            return jsonify({'error': 'Invalid or missing CSRF token'}), 403
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+# ── Authentication & Setup Routes ─────────────────────────────────────────────
+
+def _fmt_retry(secs: int) -> str:
+    mins, rem = divmod(max(1, int(secs)), 60)
+    return f'{mins}m {rem}s' if mins else f'{rem}s'
+
+
+@app.route('/setup', methods=['GET', 'POST'])
+def setup():
+    auth.init_auth()
+    base = _base_prefix()
+    if auth.user_count() > 0:
+        if request.method == 'GET':
+            return redirect(base + ('/' if g.user else '/login'))
+        abort(403)
+
+    existing_pre = request.cookies.get(auth.PRE_CSRF_COOKIE)
+    error = None
+    username = ''
+    display_name = ''
+    status_code = 200
+
+    if request.method == 'POST':
+        form_csrf = request.form.get('csrf_token', '')
+        username = (request.form.get('username') or '').strip()
+        display_name = (request.form.get('display_name') or '').strip()
+        password = request.form.get('password') or ''
+        confirm = request.form.get('password_confirm') or ''
+
+        if not auth.verify_pre_csrf('setup', existing_pre, form_csrf):
+            error = 'Your setup form expired. Please submit again.'
+            status_code = 403
+        elif password != confirm:
+            error = 'Passwords do not match.'
+            status_code = 400
+        else:
+            try:
+                user = auth.create_local_user(
+                    username=username,
+                    password=password,
+                    display_name=display_name,
+                    is_admin=True,
+                    first_user_only=True,
+                )
+                raw_token, _, ttl = auth.create_session(
+                    user['id'],
+                    ip_address=request.remote_addr or '',
+                    user_agent=request.headers.get('User-Agent', ''),
+                )
+                resp = make_response(redirect(base + '/'))
+                _set_session_cookie(resp, raw_token, ttl)
+                resp.delete_cookie(auth.PRE_CSRF_COOKIE, path=_cookie_path())
+                return resp
+            except PermissionError:
+                return redirect(base + '/login')
+            except ValueError as e:
+                error = str(e)
+                status_code = 400
+
+    cookie_nonce, form_token = auth.issue_pre_csrf('setup', existing_pre)
+    resp = make_response(render_template(
+        'setup.html',
+        base=base,
+        boot=_BOOT,
+        title=_site_title(),
+        subtitle=_resolved_subtitle(),
+        form_csrf=form_token,
+        username=username,
+        display_name=display_name,
+        error=error,
+        require_login=cfg.env_bool('AUTH_REQUIRE_LOGIN', False),
+        default_theme=_default_theme(),
+    ), status_code)
+    resp.set_cookie(
+        auth.PRE_CSRF_COOKIE,
+        cookie_nonce,
+        max_age=7200,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite='Lax',
+        path=_cookie_path(),
+    )
+    return resp
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    auth.init_auth()
+    base = _base_prefix()
+    next_url = _safe_next_url(request.values.get('next', ''))
+
+    if g.user is not None:
+        return redirect(next_url)
+    if auth.needs_initial_setup():
+        return redirect(base + '/setup')
+
+    existing_pre = request.cookies.get(auth.PRE_CSRF_COOKIE)
+    error = None
+    notice = 'Signed out.' if request.args.get('logged_out') == '1' else None
+    username = ''
+    status_code = 200
+    extra_headers = {}
+
+    if request.method == 'POST':
+        username = (request.form.get('username') or '').strip()
+        password = request.form.get('password') or ''
+        form_csrf = request.form.get('csrf_token', '')
+        ip = request.remote_addr or 'unknown'
+
+        if not oidc.allow_local_login():
+            error = 'Local password login is disabled; please sign in with SSO.'
+            status_code = 403
+        elif not auth.verify_pre_csrf('login', existing_pre, form_csrf):
+            error = 'Your sign-in form expired. Please try again.'
+            status_code = 403
+        else:
+            allowed, retry_after = auth.check_rate_limit(ip, username)
+            if not allowed:
+                error = (f'Too many failed sign-in attempts. '
+                         f'Please wait {_fmt_retry(retry_after)} before trying again.')
+                status_code = 429
+                extra_headers['Retry-After'] = str(retry_after)
+            else:
+                user = auth.authenticate_local(username, password)
+                if not user:
+                    auth.record_failed_attempt(ip, username)
+                    error = 'Invalid username or password.'
+                    status_code = 401
+                else:
+                    auth.clear_failed_attempts(ip, username)
+                    raw_token, _, ttl = auth.create_session(
+                        user['id'],
+                        ip_address=ip,
+                        user_agent=request.headers.get('User-Agent', ''),
+                    )
+                    resp = make_response(redirect(next_url))
+                    _set_session_cookie(resp, raw_token, ttl)
+                    resp.delete_cookie(auth.PRE_CSRF_COOKIE, path=_cookie_path())
+                    return resp
+
+    cookie_nonce, form_token = auth.issue_pre_csrf('login', existing_pre)
+    resp = make_response(render_template(
+        'login.html',
+        base=base,
+        boot=_BOOT,
+        title=_site_title(),
+        subtitle=_resolved_subtitle(),
+        oidc_enabled=oidc.is_enabled(),
+        oidc_provider_name=oidc.provider_name(),
+        allow_local_login=oidc.allow_local_login(),
+        form_csrf=form_token,
+        next_url=next_url,
+        username=username,
+        error=error,
+        notice=notice,
+        require_login=cfg.env_bool('AUTH_REQUIRE_LOGIN', False),
+        default_theme=_default_theme(),
+    ), status_code)
+    for hk, hv in extra_headers.items():
+        resp.headers[hk] = hv
+    resp.set_cookie(
+        auth.PRE_CSRF_COOKIE,
+        cookie_nonce,
+        max_age=7200,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite='Lax',
+        path=_cookie_path(),
+    )
+    return resp
+
+
+@app.route('/logout', methods=['POST'])
+def logout():
+    base = _base_prefix()
+    if g.user is not None:
+        provided = request.headers.get('X-CSRF-Token') or request.form.get('csrf_token')
+        if not auth.verify_csrf(g.csrf_token, provided):
+            abort(403)
+        auth.revoke_session(request.cookies.get(auth.SESSION_COOKIE))
+
+    dest = (base + '/login?logged_out=1') if cfg.env_bool('AUTH_REQUIRE_LOGIN', False) else (base + '/')
+    resp = make_response(redirect(dest))
+    _clear_session_cookie(resp)
+    return resp
+
+
+@app.route('/auth/oidc/login')
+def oidc_login():
+    base = _base_prefix()
+    next_url = _safe_next_url(request.args.get('next', ''))
+    if not oidc.is_enabled():
+        return redirect(base + '/login')
+    try:
+        auth_url, browser_bind = oidc.start_login(_oidc_redirect_uri(), next_url=next_url)
+    except oidc.OIDCError as e:
+        cookie_nonce, form_token = auth.issue_pre_csrf('login', request.cookies.get(auth.PRE_CSRF_COOKIE))
+        resp = make_response(render_template(
+            'login.html',
+            base=base,
+            boot=_BOOT,
+            title=_site_title(),
+            subtitle=_resolved_subtitle(),
+            oidc_enabled=oidc.is_enabled(),
+            oidc_provider_name=oidc.provider_name(),
+            allow_local_login=oidc.allow_local_login(),
+            form_csrf=form_token,
+            next_url=next_url,
+            username='',
+            error=str(e),
+            notice=None,
+            require_login=cfg.env_bool('AUTH_REQUIRE_LOGIN', False),
+            default_theme=_default_theme(),
+        ), 502)
+        resp.set_cookie(auth.PRE_CSRF_COOKIE, cookie_nonce, max_age=7200,
+                        httponly=True, secure=_cookie_secure(), samesite='Lax',
+                        path=_cookie_path())
+        return resp
+
+    resp = make_response(redirect(auth_url))
+    resp.set_cookie(
+        auth.OIDC_BIND_COOKIE,
+        browser_bind,
+        max_age=600,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite='Lax',
+        path=_cookie_path(),
+    )
+    return resp
+
+
+@app.route('/auth/oidc/callback')
+def oidc_callback():
+    base = _base_prefix()
+    idp_err = request.args.get('error')
+    if idp_err:
+        desc = request.args.get('error_description') or idp_err
+        err_msg = f'SSO sign-in failed: {desc}'
+        status_code = 400
+    else:
+        code = request.args.get('code', '')
+        state = request.args.get('state', '')
+        browser_bind = request.cookies.get(auth.OIDC_BIND_COOKIE)
+        try:
+            user, next_url = oidc.complete_login(
+                code=code,
+                state=state,
+                browser_bind=browser_bind,
+                redirect_uri=_oidc_redirect_uri(),
+            )
+            # Replace any prior session cookie cleanly
+            if request.cookies.get(auth.SESSION_COOKIE):
+                auth.revoke_session(request.cookies.get(auth.SESSION_COOKIE))
+            raw_token, _, ttl = auth.create_session(
+                user['id'],
+                ip_address=request.remote_addr or '',
+                user_agent=request.headers.get('User-Agent', ''),
+            )
+            resp = make_response(redirect(_safe_next_url(next_url)))
+            _set_session_cookie(resp, raw_token, ttl)
+            resp.delete_cookie(auth.OIDC_BIND_COOKIE, path=_cookie_path())
+            return resp
+        except oidc.OIDCError as e:
+            err_msg = str(e)
+            status_code = 401
+
+    cookie_nonce, form_token = auth.issue_pre_csrf('login', request.cookies.get(auth.PRE_CSRF_COOKIE))
+    resp = make_response(render_template(
+        'login.html',
+        base=base,
+        boot=_BOOT,
+        title=_site_title(),
+        subtitle=_resolved_subtitle(),
+        oidc_enabled=oidc.is_enabled(),
+        oidc_provider_name=oidc.provider_name(),
+        allow_local_login=oidc.allow_local_login(),
+        form_csrf=form_token,
+        next_url=base + '/',
+        username='',
+        error=err_msg,
+        notice=None,
+        require_login=cfg.env_bool('AUTH_REQUIRE_LOGIN', False),
+        default_theme=_default_theme(),
+    ), status_code)
+    resp.delete_cookie(auth.OIDC_BIND_COOKIE, path=_cookie_path())
+    resp.set_cookie(auth.PRE_CSRF_COOKIE, cookie_nonce, max_age=7200,
+                    httponly=True, secure=_cookie_secure(), samesite='Lax',
+                    path=_cookie_path())
+    return resp
+
+
+@app.route('/api/auth/me')
+def auth_me():
+    can_manage = bool(g.user and g.user.get('is_admin'))
+    return jsonify({
+        'authenticated': g.user is not None,
+        'user': g.user,
+        'can_manage': can_manage,
+        'oidc_enabled': oidc.is_enabled(),
+        'oidc_provider_name': oidc.provider_name() if oidc.is_enabled() else None,
+        'needs_setup': auth.needs_initial_setup(),
+    })
+
+
+# ── Dashboard & PWA Routes ────────────────────────────────────────────────────
+
+def _test_catalog():
+    """Full event group catalog with configured priority for the Admin test-alert picker."""
+    out = []
+    for group, codes in cfg.EVENT_GROUPS:
+        items = []
+        for code in codes:
+            name = cfg.EVENT_CODE_NAMES.get(code, code)
+            prio, _ = cfg.priority_for_eee(code)
+            items.append([code, name, prio])
+        out.append([group, items])
+    return out
+
+
+def _home_coords():
+    """Best-effort [lat, lon] for synthesizing a local test-alert polygon."""
+    rad = _radar_cfg()
+    if rad.get('home'):
+        return rad['home']
+    loc_str = cfg.env('LOCATION', '').strip()
+    if ',' in loc_str:
+        parts = loc_str.split(',', 1)
+        try:
+            return [float(parts[0].strip()), float(parts[1].strip())]
+        except ValueError:
+            pass
+    # Fallback: centroid of first cached zone GeoJSON if available
+    zdir = Path(cfg.env('MAP_CACHE_DIR', '/alerts/mapdata')) / 'zones'
+    if zdir.is_dir():
+        for p in sorted(zdir.glob('*.geojson'))[:3]:
+            try:
+                geom = json.loads(p.read_text()).get('geometry') or {}
+                ring = geom.get('coordinates', [[]])[0]
+                if geom.get('type') == 'MultiPolygon' and ring:
+                    ring = ring[0]
+                pts = [pt for pt in ring if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                if pts:
+                    lon = sum(pt[0] for pt in pts) / len(pts)
+                    lat = sum(pt[1] for pt in pts) / len(pts)
+                    return [lat, lon]
+            except Exception:
+                pass
+    return [42.48, -83.15]
+
+
+def _synthetic_polygon():
+    """Build a closed GeoJSON storm-warning polygon (~15 km) around the home location."""
+    lat, lon = _home_coords()
+    dlat = 0.075
+    dlon = 0.10
+    ring = [
+        [round(lon - dlon, 5),       round(lat - dlat * 0.8, 5)],
+        [round(lon + dlon * 0.6, 5), round(lat - dlat, 5)],
+        [round(lon + dlon * 1.1, 5), round(lat + dlat * 0.9, 5)],
+        [round(lon - dlon * 0.4, 5), round(lat + dlat * 1.1, 5)],
+        [round(lon - dlon, 5),       round(lat - dlat * 0.8, 5)],
+    ]
+    return {'type': 'Polygon', 'coordinates': [ring]}
+
+
+def _is_radio_alive() -> bool:
+    if not cfg.env_bool('RADIO_ENABLED', True):
+        return False
+    try:
+        return (time.time() - os.path.getmtime('/tmp/radio_alive')) < 30
+    except OSError:
+        return False
+
+
 @app.route('/')
 def index():
-    import config as cfg
-    page = (_HTML
-        .replace('__TITLE__',    _html.escape(SITE_TITLE))
-        .replace('__SUBTITLE__', _html.escape(_resolved_subtitle()))
-        .replace('__FOOTER__',   _html.escape(SITE_FOOTER))
-        .replace('__PUSH_ENABLED__', 'true' if WEB_PUSH_ENABLED else 'false')
-        .replace('__ALLOW_DISMISS__', 'true' if ALLOW_DISMISS else 'false')
-        .replace('__LIVE_PLAYER__', _LIVE_PLAYER_HTML if RADIO_ENABLED else '')
-        .replace('__EVENT_GROUPS__', _json_for_script(_notifiable_event_groups()))
-        .replace('__TEST_EEE__', _json_for_script(sorted(cfg.TEST_EEE)))
-        .replace('__RADAR_CFG__', _json_for_script(_radar_cfg()))
-        .replace('__BASE__', _base_prefix())
+    base = _base_prefix()
+    can_manage = bool(g.user and g.user.get('is_admin'))
+    push_enabled = cfg.env_bool('WEB_PUSH_ENABLED', True)
+    radio_enabled = cfg.env_bool('RADIO_ENABLED', True)
+    radio_alive = _is_radio_alive()
+    needs_setup = auth.needs_initial_setup()
+    show_login_btn = (g.user is None) and (not needs_setup) and (
+        auth.user_count() > 0 or oidc.is_enabled()
     )
-    return page, 200, {'Content-Type': 'text/html; charset=utf-8'}
 
+    app_cfg = {
+        'base': base,
+        'radar': _radar_cfg(),
+        'pushEnabled': push_enabled,
+        'canManage': can_manage,
+        'csrfToken': g.csrf_token if g.user else '',
+        'user': g.user,
+        'eventGroups': _notifiable_event_groups(),
+        'testCatalog': _test_catalog() if can_manage else [],
+        'testEee': sorted(cfg.TEST_EEE),
+    }
+
+    return render_template(
+        'index.html',
+        base=base,
+        boot=_BOOT,
+        title=_site_title(),
+        subtitle=_resolved_subtitle(),
+        footer=_site_footer(),
+        radio_enabled=radio_enabled,
+        radio_alive=radio_alive,
+        user=g.user,
+        csrf_token=g.csrf_token,
+        can_manage=can_manage,
+        needs_setup=needs_setup,
+        show_login_btn=show_login_btn,
+        default_theme=_default_theme(),
+        app_config_json=_json_for_script(app_cfg),
+    )
 
 
 @app.route('/manifest.json')
@@ -1620,18 +838,30 @@ def manifest():
 
 @app.route('/sw.js')
 def service_worker():
-    body = _SW.replace('__BASE__', _base_prefix())
+    body = _service_worker_js(_base_prefix())
     return Response(body, mimetype='application/javascript',
                     headers={'Service-Worker-Allowed': '/', 'Cache-Control': 'no-cache'})
 
 
 @app.route('/icons/<filename>')
 def icon(filename):
-    path = Path('/app/scripts/icons') / filename
+    path = _safe_path(Path(SCRIPT_DIR) / 'icons', filename)
     if not path.exists() or path.suffix != '.png':
         abort(404)
     return send_file(path, mimetype='image/png')
 
+
+@app.route('/static/<path:filename>')
+def serve_static(filename):
+    path = _safe_path(Path(SCRIPT_DIR) / 'static', filename)
+    if not path.exists() or not path.is_file():
+        abort(404)
+    resp = send_file(path)
+    resp.headers['Cache-Control'] = 'public, max-age=86400'
+    return resp
+
+
+# ── Web Push Routes ───────────────────────────────────────────────────────────
 
 @app.route('/push/vapid-public-key')
 def push_public_key():
@@ -1640,17 +870,19 @@ def push_public_key():
 
 @app.route('/push/subscribe', methods=['POST'])
 def push_subscribe():
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
     data = request.get_json(silent=True) or {}
     try:
-        sub   = data['subscription']
-        codes = data.get('eventCodes')  # list of EEE strings, or null for preset
+        sub      = data['subscription']
+        codes    = data.get('eventCodes')  # list of EEE strings, or null for preset
         endpoint = sub['endpoint']
         p256dh   = sub['keys']['p256dh']
-        auth     = sub['keys']['auth']
+        auth_key = sub['keys']['auth']
         min_pri  = int(data.get('minPriority', 3))
     except (KeyError, TypeError, ValueError):
         abort(400)
-    pushdb.save_subscription(endpoint, p256dh, auth, min_pri, event_codes=codes)
+    pushdb.save_subscription(endpoint, p256dh, auth_key, min_pri, event_codes=codes)
     return jsonify({'ok': True})
 
 
@@ -1665,6 +897,8 @@ def push_info():
 
 @app.route('/push/unsubscribe', methods=['POST'])
 def push_unsubscribe():
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
     data = request.get_json(silent=True) or {}
     endpoint = data.get('endpoint')
     if not endpoint:
@@ -1673,18 +907,23 @@ def push_unsubscribe():
     return jsonify({'ok': True})
 
 
+# ── Live Radio Stream & Alert API ─────────────────────────────────────────────
+
 def _wav_header(sample_rate=22050, channels=1, bits=16):
     byte_rate   = sample_rate * channels * bits // 8
     block_align = channels * bits // 8
     h  = struct.pack('<4sI4s', b'RIFF', 0xFFFFFFFF, b'WAVE')
     h += struct.pack('<4sIHHIIHH', b'fmt ', 16, 1, channels,
-                    sample_rate, byte_rate, block_align, bits)
+                     sample_rate, byte_rate, block_align, bits)
     h += struct.pack('<4sI', b'data', 0xFFFFFFFF)
     return h
 
 
 @app.route('/stream')
 def audio_stream():
+    if not _is_radio_alive():
+        abort(503)
+
     @stream_with_context
     def generate():
         yield _wav_header()
@@ -1707,7 +946,6 @@ def status():
         freq = Path('/tmp/current_freq').read_text().strip()
     except OSError:
         freq = None
-    import config as cfg
     map_meta = {}
     try:
         with open(Path(cfg.env('MAP_CACHE_DIR', '/alerts/mapdata')) / 'meta.json') as f:
@@ -1717,18 +955,11 @@ def status():
     except (OSError, ValueError):
         pass
     radio_enabled = cfg.env_bool('RADIO_ENABLED', True)
-    radio_alive = False
-    if radio_enabled:
-        try:
-            radio_alive = (time.time() - os.path.getmtime('/tmp/radio_alive')) < 30
-        except OSError:
-            radio_alive = False
-    # Enabled state comes from config (source of truth for which chips to show);
-    # health comes from the per-source status file. This way an enabled source
-    # whose daemon never came up still shows a "down" chip rather than vanishing.
+    radio_alive = _is_radio_alive()
     src = cfg.get_source_status()
     nwws = src.get('nwws', {})
     api  = src.get('api', {})
+    can_manage = bool(g.user and g.user.get('is_admin'))
     return jsonify({
         'frequency': freq,
         'radio': {'enabled': radio_enabled, 'alive': radio_alive},
@@ -1738,13 +969,12 @@ def status():
                   'last_success_ts': api.get('last_success_ts')},
         'sources': src,
         'map': map_meta,
-        'allow_dismiss': ALLOW_DISMISS,
+        'allow_dismiss': can_manage,
+        'can_manage': can_manage,
     })
 
 
 def _with_areas(alert: dict) -> dict:
-    """Attach 'areas' — reverse-FIPS county listing, e.g. 'KY - Clark, Madison'
-    — for the dashboard to show after the full alert text."""
     alert['areas'] = fips_lookup.format_grouped_cached(alert['fips']) if alert.get('fips') else ''
     return alert
 
@@ -1757,7 +987,6 @@ def _alerts_json(limit=200):
 def events():
     @stream_with_context
     def generate():
-        # Send current snapshot immediately so the page loads with data
         yield f'data: {json.dumps(_alerts_json())}\n\n'
         try:
             last_mtime = os.path.getmtime('/tmp/alerts_updated')
@@ -1775,7 +1004,7 @@ def events():
                 last_mtime = mtime
                 yield f'data: {json.dumps(_alerts_json())}\n\n'
             elif tick % 15 == 0:
-                yield 'event: ping\ndata: 1\n\n'  # keep-alive (named so the client can react)
+                yield 'event: ping\ndata: 1\n\n'
     return Response(generate(), mimetype='text/event-stream',
                     headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
@@ -1794,26 +1023,49 @@ def get_alert(alert_id):
 
 
 @app.route('/api/alerts/<alert_id>/dismiss', methods=['POST'])
+@_require_admin_csrf
 def dismiss_alert(alert_id):
-    """Hide an alert from the dashboard (soft flag; the row is kept).
-
-    Off unless ALLOW_DISMISS is set, and unauthenticated when on: the app has
-    no login, so restrict this path at the reverse proxy. The JSON content-type
-    requirement is the same CSRF guard /api/test-alert uses.
-    """
-    if not ALLOW_DISMISS:
-        abort(403)
+    """Hide an alert from the dashboard (soft flag; admin + CSRF protected)."""
     if not (request.content_type or '').startswith('application/json'):
         abort(415)
     if not alertdb.get_alert(alert_id):
         abort(404)
-    alertdb.dismiss_alert(alert_id)   # idempotent: already-dismissed is still ok
+    alertdb.dismiss_alert(alert_id)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/alerts/<alert_id>/undismiss', methods=['POST'])
+@_require_admin_csrf
+def undismiss_alert(alert_id):
+    """Restore a previously dismissed alert onto the dashboard."""
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
+    if not alertdb.get_alert(alert_id):
+        abort(404)
+    alertdb.undismiss_alert(alert_id)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/alerts/<alert_id>', methods=['DELETE'])
+@_require_admin_csrf
+def delete_alert_route(alert_id):
+    """Permanently delete a test alert or expired alert and its disk artifacts."""
+    row = alertdb.get_alert(alert_id)
+    if not row:
+        abort(404)
+    now = time.time()
+    if not row.get('is_test') and row.get('expires_at') and row['expires_at'] > now:
+        return jsonify({
+            'error': 'Active real alerts cannot be permanently deleted while unexpired '
+                     '(the API poller would re-ingest and re-notify). Dismiss it instead, '
+                     'then delete once expired.'
+        }), 409
+    alertdb.delete_alert(alert_id)
     return jsonify({'ok': True})
 
 
 def _safe_path(base, filename):
-    """Resolve filename under base, refusing path-traversal escapes (`..`,
-    absolute paths). Aborts 404 if the resolved path leaves base."""
+    """Resolve filename under base, refusing path-traversal escapes (`..`, absolute paths)."""
     base = Path(base).resolve()
     path = (base / filename).resolve()
     if base != path and base not in path.parents:
@@ -1843,7 +1095,6 @@ def serve_map(filename):
 
 @app.route('/tiles/<int:z>/<int:x>/<int:y>.png')
 def serve_tile(z, x, y):
-    import config as cfg
     path = Path(cfg.env('MAP_CACHE_DIR', '/alerts/mapdata')) / 'tiles' / str(z) / str(x) / f'{y}.png'
     if not path.exists():
         abort(404)
@@ -1855,14 +1106,11 @@ def serve_tile(z, x, y):
 @app.route('/api/zonegeo')
 def zone_geo():
     """Cached zone geometries for the given fips/ugc list (county fallback maps)."""
-    import config as cfg
     keys = [k for k in (request.args.get('fips', '') + ',' +
                         request.args.get('ugc', '')).replace(' ', ',').split(',') if k]
     zdir = Path(cfg.env('MAP_CACHE_DIR', '/alerts/mapdata')) / 'zones'
     feats = []
     for key in keys[:30]:
-        # SAME (6 digits) or UGC (e.g. MIC163) only — never let a request-supplied
-        # key carry path separators into the zones directory lookup.
         if not re.fullmatch(r'[A-Za-z0-9]{6}', key):
             continue
         if key[0].isdigit():
@@ -1881,67 +1129,327 @@ def zone_geo():
 
 
 @app.route('/api/test-alert', methods=['POST'])
+@_require_admin_csrf
 def test_alert():
-    """Inject a demo alert through the full pipeline (notify, map, MQTT).
-
-    Rows are flagged is_test, styled distinctly, and purged after 24h.
-    """
-    # CSRF guard: this endpoint fires real notifications to every target, so
-    # require a JSON content-type. That forces a CORS preflight for cross-origin
-    # callers, blocking a naive form/img-based cross-site POST.
+    """Inject a configurable test alert (specific event type, polygon, dry-run)."""
     if not (request.content_type or '').startswith('application/json'):
         abort(415)
-    import time as _t
-    import config as cfg
     from ingest import IncomingAlert, ingest
-    now = _t.time()
+
+    data = request.get_json(silent=True) or {}
+    eee = str(data.get('eee') or 'DMO').strip().upper()
+    if eee not in cfg.EVENT_CODE_NAMES:
+        return jsonify({'error': f"Unknown event code '{eee}'."}), 400
+
+    try:
+        duration_mins = int(data.get('duration_mins', 15))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'duration_mins must be an integer.'}), 400
+    duration_mins = max(0, min(240, duration_mins))
+
+    include_polygon = bool(data.get('include_polygon', False))
+    dry_run = bool(data.get('dry_run', False))
+
+    event_name = 'Test Message' if eee == 'DMO' else cfg.EVENT_CODE_NAMES[eee]
+    phen, sig = cfg.EEE_TO_VTEC.get(eee, ('XX', 'T'))
+    prio, _ = cfg.priority_for_eee(eee)
+    sev_map = {5: 'Extreme', 4: 'Severe', 3: 'Moderate', 2: 'Minor', 1: 'Minor'}
+
+    custom_headline = str(data.get('headline') or '').strip()[:240]
+    custom_desc = str(data.get('description') or '').strip()[:4000]
+
+    default_headline = (
+        'This is a test of the alert pipeline — notifications, map rendering, and integrations.'
+        if eee == 'DMO'
+        else f'[TEST] {event_name} — synthetic dashboard test alert.'
+    )
+    exp_note = (
+        'Marked expired immediately for history testing.'
+        if duration_mins == 0
+        else f'Expires in {duration_mins} minute{"s" if duration_mins != 1 else ""}.'
+    )
+    default_desc = (
+        f'Test {event_name} ({eee}) generated from the dashboard'
+        f'{" (dashboard-only dry run — notifications & MQTT skipped)" if dry_run else ""}. '
+        f'{exp_note} Automatically purged after 24 hours.'
+    )
+
+    now = time.time()
+    expires_ts = (now - 1) if duration_mins == 0 else (now + duration_mins * 60)
     fips = sorted(cfg.filter_same_codes()) or ['026163']
+    geometry = _synthetic_polygon() if include_polygon else None
+    unique_seq = f'{int(now * 1000) % 100000000:08d}'
+
+    # Realistic sample IBW hazards, motion, and TTS instructions on severe test alerts
+    sample_hazards = None
+    sample_motion = None
+    sample_instr = 'This is a synthetic test alert — no protective action is required.'
+    if eee == 'TOR':
+        sample_hazards = {'tornado_detection': 'RADAR INDICATED', 'max_hail_in': 1.25}
+        sample_motion = {'from_deg': 245, 'toward_deg': 65, 'toward_compass': 'ENE',
+                         'speed_kt': 30, 'speed_mph': 35, 'lat': None, 'lon': None, 'track': []}
+        sample_instr = 'TEST ONLY — For a real Tornado Warning, move to a basement or interior room on the lowest floor.'
+    elif eee == 'SVR':
+        sample_hazards = {'tornado_detection': 'POSSIBLE', 'max_wind_mph': 65, 'max_hail_in': 1.0}
+        sample_motion = {'from_deg': 260, 'toward_deg': 80, 'toward_compass': 'E',
+                         'speed_kt': 40, 'speed_mph': 46, 'lat': None, 'lon': None, 'track': []}
+    elif eee == 'FFW':
+        sample_hazards = {'flash_flood_detection': 'RADAR INDICATED'}
+        sample_instr = 'TEST ONLY — Turn around, don\'t drown when encountering flooded roads.'
+    elif eee == 'EWW':
+        sample_hazards = {'max_wind_mph': 115}
+
     alert_id = ingest(IncomingAlert(
         source='test',
-        event_name='Test Message',
+        event_name=event_name,
         issue_ts=now,
-        eee='DMO',
-        # unique pseudo-VTEC so repeated tests stay separate rows
-        vtec={'action': 'NEW', 'office': 'TEST', 'phen': 'XX', 'sig': 'T',
-              'etn': '0000', 'key': f'TEST.XX.T.{int(now)}'},
+        eee=eee,
+        vtec={'action': 'NEW', 'office': 'TEST', 'phen': phen, 'sig': sig,
+              'etn': '0000', 'key': f'TEST.{phen}.{sig}.{unique_seq}'},
         fips=set(fips),
-        expires_ts=now + 900,
-        headline='This is a test of the alert pipeline — notifications, '
-                 'map rendering, and integrations.',
-        description='Test alert generated from the dashboard. It expires in '
-                    '15 minutes and is automatically deleted after 24 hours.',
+        expires_ts=expires_ts,
+        headline=custom_headline or default_headline,
+        description=custom_desc or default_desc,
+        instruction=sample_instr,
+        geometry=geometry,
+        severity=sev_map.get(prio, 'Moderate'),
+        onset_ts=now,
         is_test=True,
+        silent=dry_run,
+        hazards=sample_hazards,
+        storm_motion=sample_motion,
     ))
-    return jsonify({'id': alert_id})
+    return jsonify({
+        'id': alert_id,
+        'eee': eee,
+        'event_name': event_name,
+        'priority': prio,
+        'dry_run': dry_run,
+        'include_polygon': include_polygon,
+    })
 
 
-@app.route('/static/leaflet/<path:filename>')
-def serve_leaflet(filename):
-    path = _safe_path('/app/scripts/static/leaflet', filename)
-    if not path.exists():
+# ── Admin Panel UI & Management API ───────────────────────────────────────────
+
+@app.route('/admin')
+def admin_page():
+    base = _base_prefix()
+    if g.user is None:
+        if auth.needs_initial_setup():
+            return redirect(base + '/setup')
+        return redirect(f"{base}/login?next={quote(base + '/admin')}")
+    if not g.user.get('is_admin'):
+        abort(403)
+
+    admin_cfg = {
+        'base': base,
+        'csrfToken': g.csrf_token,
+        'user': g.user,
+        'oidcRedirectUri': _oidc_redirect_uri(),
+        'eventGroups': cfg.event_groups_display(),
+        'testEee': sorted(cfg.TEST_EEE),
+    }
+    return render_template(
+        'admin.html',
+        base=base,
+        boot=_BOOT,
+        title=_site_title(),
+        subtitle=_resolved_subtitle(),
+        footer=_site_footer(),
+        user=g.user,
+        csrf_token=g.csrf_token,
+        default_theme=_default_theme(),
+        admin_config_json=_json_for_script(admin_cfg),
+    )
+
+
+@app.route('/api/admin/settings')
+@_require_admin
+def admin_get_settings():
+    return jsonify({
+        'settings': admin_schema.snapshot(),
+        'oidc_redirect_uri': _oidc_redirect_uri(),
+    })
+
+
+@app.route('/api/admin/settings', methods=['POST'])
+@_require_admin_csrf
+def admin_save_settings():
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
+    data = request.get_json(silent=True) or {}
+    updates = data.get('updates') or {}
+    clear_secrets = data.get('clear_secrets') or []
+    try:
+        restart_keys = admin_schema.validate_and_save(updates, clear_secrets=clear_secrets)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({
+        'ok': True,
+        'restart_keys': restart_keys,
+        'settings': admin_schema.snapshot(),
+    })
+
+
+@app.route('/api/admin/settings/<key>', methods=['DELETE'])
+@_require_admin_csrf
+def admin_reset_setting(key):
+    if key not in admin_schema.SCHEMA:
+        return jsonify({'error': f"Unknown setting '{key}'."}), 404
+    settings.delete_setting(key)
+    return jsonify({
+        'ok': True,
+        'settings': admin_schema.snapshot(),
+    })
+
+
+@app.route('/api/admin/oidc/test', methods=['POST'])
+@_require_admin_csrf
+def admin_test_oidc():
+    """Verify OIDC discovery document & JWKS reachability before saving/enabling."""
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
+    import requests as _req
+    data = request.get_json(silent=True) or {}
+    issuer = str(data.get('issuer_url') or cfg.env('OIDC_ISSUER_URL') or '').strip()
+    if not issuer:
+        return jsonify({'error': 'Enter an OIDC Issuer URL first.'}), 400
+    try:
+        oidc._validate_issuer_scheme(issuer)
+        wk_url = issuer.rstrip('/') + '/.well-known/openid-configuration'
+        r = _req.get(wk_url, timeout=10, headers={'Accept': 'application/json'})
+        r.raise_for_status()
+        doc = r.json()
+        for req_field in ('issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri'):
+            if not doc.get(req_field):
+                return jsonify({'error': f"Discovery document missing '{req_field}'."}), 400
+        jr = _req.get(doc['jwks_uri'], timeout=10, headers={'Accept': 'application/json'})
+        jr.raise_for_status()
+        jwks = jr.json()
+        key_count = len(jwks.get('keys') or [])
+    except Exception as e:
+        return jsonify({'error': f'OIDC discovery test failed: {e}'}), 400
+
+    return jsonify({
+        'ok': True,
+        'issuer': doc['issuer'],
+        'authorization_endpoint': doc['authorization_endpoint'],
+        'keys_count': key_count,
+    })
+
+
+@app.route('/api/admin/actions/poll-now', methods=['POST'])
+@_require_admin_csrf
+def admin_poll_now():
+    try:
+        Path('/tmp/poll_now').touch()
+    except OSError as e:
+        return jsonify({'error': str(e)}), 500
+    return jsonify({'ok': True})
+
+
+@app.route('/api/admin/actions/cleanup', methods=['POST'])
+@_require_admin_csrf
+def admin_run_cleanup():
+    alertdb.cleanup()
+    auth.cleanup_auth()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/admin/dismissed')
+@_require_admin
+def admin_list_dismissed():
+    rows = [_with_areas(a) for a in alertdb.get_dismissed_alerts(200)]
+    return jsonify({'alerts': rows})
+
+
+@app.route('/api/admin/users')
+@_require_admin
+def admin_list_users():
+    return jsonify({'users': auth.list_users()})
+
+
+@app.route('/api/admin/users', methods=['POST'])
+@_require_admin_csrf
+def admin_create_user():
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
+    data = request.get_json(silent=True) or {}
+    try:
+        user = auth.create_local_user(
+            username=str(data.get('username') or ''),
+            password=str(data.get('password') or ''),
+            display_name=str(data.get('display_name') or ''),
+            email=str(data.get('email') or ''),
+            is_admin=bool(data.get('is_admin', True)),
+        )
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'ok': True, 'user': user})
+
+
+@app.route('/api/admin/users/<int:user_id>', methods=['PATCH'])
+@_require_admin_csrf
+def admin_update_user(user_id):
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
+    data = request.get_json(silent=True) or {}
+    kwargs = {'actor_user_id': g.user['id']}
+    if 'display_name' in data:
+        kwargs['display_name'] = str(data['display_name'] or '')
+    if 'is_admin' in data:
+        kwargs['is_admin'] = bool(data['is_admin'])
+    if 'disabled' in data:
+        kwargs['disabled'] = bool(data['disabled'])
+    try:
+        user = auth.update_user(user_id, **kwargs)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'ok': True, 'user': user})
+
+
+@app.route('/api/admin/users/<int:user_id>/password', methods=['POST'])
+@_require_admin_csrf
+def admin_change_user_password(user_id):
+    if not (request.content_type or '').startswith('application/json'):
+        abort(415)
+    data = request.get_json(silent=True) or {}
+    new_pw = str(data.get('password') or '')
+    keep_tok = request.cookies.get(auth.SESSION_COOKIE) if user_id == g.user['id'] else None
+    try:
+        auth.change_password(user_id, new_pw, keep_session_token=keep_tok)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'ok': True})
+
+
+@app.route('/api/admin/users/<int:user_id>', methods=['DELETE'])
+@_require_admin_csrf
+def admin_delete_user(user_id):
+    try:
+        deleted = auth.delete_user(user_id, actor_user_id=g.user['id'])
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if not deleted:
         abort(404)
-    resp = send_file(path)
-    resp.headers['Cache-Control'] = 'public, max-age=86400'
-    return resp
+    return jsonify({'ok': True})
 
 
 def _cleanup_loop():
     alertdb.cleanup()
+    auth.cleanup_auth()
     while True:
         time.sleep(86400)
         alertdb.cleanup()
+        auth.cleanup_auth()
 
 
 if __name__ == '__main__':
-    import config as cfg
     from waitress import serve
     alertdb.init_db()
     pushdb.init_push()
+    auth.init_auth()
     threading.Thread(target=_cleanup_loop, daemon=True).start()
-    # Each SSE alert stream and live-audio stream holds a thread for the life
-    # of the connection, so size the pool well above expected concurrent
-    # clients. Default suits a handful of dashboard tabs; raise WEB_THREADS if
-    # you fan out to more devices.
     threads = cfg.env_int('WEB_THREADS', 24)
     print(f'web: serving on 0.0.0.0:8082 via waitress ({threads} threads)',
           flush=True)

@@ -11,7 +11,7 @@
 import os
 import sys
 
-sys.path.insert(0, '/app/scripts')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import nwws_parse as np
 
 FIX = os.path.join(os.path.dirname(__file__), 'fixtures')
