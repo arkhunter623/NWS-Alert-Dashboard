@@ -572,6 +572,118 @@ def test_monthly_rwt_to_rmt_promotion():
           len(al4) == 1 and al4[0]['eee'] == 'RMT')
 
 
+def test_indepth_test_simulator_api_and_lifecycle():
+    print('In-depth Test Simulator: PDS/LEO spotter TOR, polygon proximity modes, storm motion, CON escalation & CAN /clear')
+    fresh_env()
+    import test_sim
+
+    settings.set_many({
+        'LOCATION': '41.2565,-95.9345',
+        'MQTT_ENABLED': 'true',
+        'MQTT_TOPIC': 'nws-alerts',
+        'MQTT_TEST_TOPIC_MODE': 'normal',
+    })
+
+    # 1. Start with Radar-Indicated TOR in near-miss mode (~3.5 mi outside polygon)
+    _PUBLISHED.clear()
+    d1 = test_sim.run_test_alert({
+        'vtec_action': 'NEW',
+        'eee': 'TOR',
+        'duration_mins': 15,
+        'polygon_mode': 'near',
+        'spotter_source': 'radar',
+        'hazards': {'tornado_detection': 'RADAR INDICATED', 'max_hail_in': 1.25,
+                    'pds': False, 'emergency': False},
+        'storm_motion': {'toward_compass': 'NE', 'speed_mph': 35},
+        'mqtt_include_active': True,
+        'dry_run': False,
+    })
+    check('near-miss TOR returns in_polygon=False (~2.5-5.0 mi)',
+          d1['in_polygon'] is False and 2.5 <= d1['distance_mi'] <= 5.0, d1)
+    al_new = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert'][-1]
+    act_new = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/active'][-1]
+    check('MQTT /alert has kind="new", is_test=1, in_polygon=False, toward_compass="NE" (from 225 deg)',
+          al_new['kind'] == 'new' and al_new['is_test'] == 1
+          and al_new['in_polygon'] is False
+          and al_new['storm_motion']['toward_compass'] == 'NE'
+          and al_new['storm_motion']['toward_deg'] == 45
+          and al_new['storm_motion']['from_deg'] == 225
+          and al_new['storm_motion']['speed_mph'] == 35, al_new)
+    check('mqtt_include_active=True opted test alert into retained /active',
+          act_new['count'] == 1 and act_new['any_in_polygon'] is False, act_new)
+
+    # 2. Escalate same active test alert (CON) -> PDS Confirmed Tornado via LEO & Storm Spotters + Direct Hit (inside)!
+    _PUBLISHED.clear()
+    d2 = test_sim.run_test_alert({
+        'vtec_action': 'CON',
+        'target_alert_id': d1['id'],
+        'eee': 'TOR',
+        'duration_mins': 30,
+        'polygon_mode': 'inside',
+        'spotter_source': 'leo_spotters',
+        'hazards': {
+            'tornado_detection': 'OBSERVED',
+            'tornado_damage_threat': 'CONSIDERABLE',
+            'max_hail_in': 2.50,
+            'pds': True,
+            'emergency': False,
+        },
+        'storm_motion': {'toward_compass': 'ENE', 'speed_mph': 45},
+        'mqtt_include_active': True,
+        'dry_run': False,
+    })
+    check('CON escalation updates same alert id in place & moves polygon to Direct Hit (in_polygon=True)',
+          d2['id'] == d1['id'] and d2['in_polygon'] is True, d2)
+    al_upd = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert'][-1]
+    act_upd = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/active'][-1]
+    check('MQTT /alert emits kind="update", is_escalation=True, OBSERVED, PDS, LEO/spotter text & ENE @ 45 mph',
+          al_upd['kind'] == 'update'
+          and al_upd['is_escalation'] is True
+          and al_upd['update_count'] == 1
+          and al_upd['in_polygon'] is True
+          and al_upd['distance_mi'] == 0.0
+          and al_upd['hazards']['tornado_detection'] == 'OBSERVED'
+          and al_upd['hazards']['tornado_damage_threat'] == 'CONSIDERABLE'
+          and al_upd['hazards']['pds'] is True
+          and al_upd['hazards']['max_hail_in'] == 2.5
+          and al_upd['storm_motion']['toward_compass'] == 'ENE'
+          and al_upd['storm_motion']['speed_mph'] == 45
+          and '[TEST]' in al_upd['headline']
+          and 'Law enforcement and trained weather spotters' in al_upd['description'], al_upd)
+    check('retained /active reflects any_observed_tornado=True, any_in_polygon=True, any_emergency_or_pds=True',
+          act_upd['any_observed_tornado'] is True
+          and act_upd['any_in_polygon'] is True
+          and act_upd['any_emergency_or_pds'] is True, act_upd)
+
+    # 3. Cancel active test alert (CAN) -> emits nws-alerts/clear ONLY (no spurious /alert) & resets /active!
+    _PUBLISHED.clear()
+    test_sim.run_test_alert({
+        'vtec_action': 'CAN',
+        'target_alert_id': d1['id'],
+    })
+    clr_msgs = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/clear']
+    spurious_alerts = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/alert']
+    act_clr = [p for t, p, _, _ in _PUBLISHED if t == 'nws-alerts/active'][-1]
+    check('CAN emits nws-alerts/clear (clear_reason="cancelled") without firing nws-alerts/alert',
+          len(clr_msgs) == 1 and clr_msgs[0]['clear_reason'] == 'cancelled'
+          and clr_msgs[0]['id'] == d1['id'] and len(spurious_alerts) == 0,
+          (clr_msgs, spurious_alerts))
+    check('retained /active resets to count=0, all_clear=True after test CAN',
+          act_clr['count'] == 0 and act_clr['all_clear'] is True, act_clr)
+
+    # 4. Distant ('far' > 12 mi) & No-Polygon ('none' -> null) proximity modes
+    r_far = test_sim.run_test_alert({
+        'eee': 'SVR', 'polygon_mode': 'far', 'dry_run': True,
+    })
+    r_none = test_sim.run_test_alert({
+        'eee': 'SVR', 'polygon_mode': 'none', 'dry_run': True,
+    })
+    check('far polygon_mode yields in_polygon=False & distance_mi >= 12.0; none yields in_polygon=None',
+          r_far['in_polygon'] is False and r_far['distance_mi'] >= 12.0
+          and r_none['in_polygon'] is None and r_none['include_polygon'] is False,
+          (r_far, r_none))
+
+
 if __name__ == '__main__':
     try:
         test_nwws_and_cap_hazard_motion_parsers()
@@ -579,6 +691,7 @@ if __name__ == '__main__':
         test_polygon_proximity_and_mqtt_lifecycle()
         test_mqtt_advanced_filtering_and_env_upgrade_preservation()
         test_monthly_rwt_to_rmt_promotion()
+        test_indepth_test_simulator_api_and_lifecycle()
     finally:
         for d in _TMP_DIRS:
             shutil.rmtree(d, ignore_errors=True)

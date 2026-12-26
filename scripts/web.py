@@ -11,8 +11,10 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
+import datetime
 import functools
 import json
+import math
 import re
 import struct
 import threading
@@ -39,9 +41,11 @@ import alerts as alertdb
 import auth
 import config as cfg
 import fips_lookup
+import hazards as haz_mod
 import oidc
 import push as pushdb
 import settings
+import test_sim
 
 app = Flask(
     __name__,
@@ -138,14 +142,8 @@ def _resolved_subtitle() -> str:
 def _radar_cfg() -> dict:
     """Client config for the animated radar overlay (IEM NEXRAD N0Q tiles) and
     the home-location pin."""
-    home = None
-    try:
-        with open(DERIVED_JSON) as f:
-            loc = json.load(f).get('location')
-        if isinstance(loc, (list, tuple)) and len(loc) == 2:
-            home = [float(loc[0]), float(loc[1])]
-    except (OSError, ValueError, TypeError):
-        pass
+    hc = haz_mod.get_home_coords()
+    home = [hc[0], hc[1]] if hc else None
     opacity = cfg.env_float('RADAR_OPACITY', 0.55)
     return {
         'enabled':      cfg.env_bool('RADAR_ENABLED', True),
@@ -731,52 +729,6 @@ def _test_catalog():
     return out
 
 
-def _home_coords():
-    """Best-effort [lat, lon] for synthesizing a local test-alert polygon."""
-    rad = _radar_cfg()
-    if rad.get('home'):
-        return rad['home']
-    loc_str = cfg.env('LOCATION', '').strip()
-    if ',' in loc_str:
-        parts = loc_str.split(',', 1)
-        try:
-            return [float(parts[0].strip()), float(parts[1].strip())]
-        except ValueError:
-            pass
-    # Fallback: centroid of first cached zone GeoJSON if available
-    zdir = Path(cfg.env('MAP_CACHE_DIR', '/alerts/mapdata')) / 'zones'
-    if zdir.is_dir():
-        for p in sorted(zdir.glob('*.geojson'))[:3]:
-            try:
-                geom = json.loads(p.read_text()).get('geometry') or {}
-                ring = geom.get('coordinates', [[]])[0]
-                if geom.get('type') == 'MultiPolygon' and ring:
-                    ring = ring[0]
-                pts = [pt for pt in ring if isinstance(pt, (list, tuple)) and len(pt) >= 2]
-                if pts:
-                    lon = sum(pt[0] for pt in pts) / len(pts)
-                    lat = sum(pt[1] for pt in pts) / len(pts)
-                    return [lat, lon]
-            except Exception:
-                pass
-    return [42.48, -83.15]
-
-
-def _synthetic_polygon():
-    """Build a closed GeoJSON storm-warning polygon (~15 km) around the home location."""
-    lat, lon = _home_coords()
-    dlat = 0.075
-    dlon = 0.10
-    ring = [
-        [round(lon - dlon, 5),       round(lat - dlat * 0.8, 5)],
-        [round(lon + dlon * 0.6, 5), round(lat - dlat, 5)],
-        [round(lon + dlon * 1.1, 5), round(lat + dlat * 0.9, 5)],
-        [round(lon - dlon * 0.4, 5), round(lat + dlat * 1.1, 5)],
-        [round(lon - dlon, 5),       round(lat - dlat * 0.8, 5)],
-    ]
-    return {'type': 'Polygon', 'coordinates': [ring]}
-
-
 def _is_radio_alive() -> bool:
     if not cfg.env_bool('RADIO_ENABLED', True):
         return False
@@ -1060,7 +1012,14 @@ def delete_alert_route(alert_id):
                      '(the API poller would re-ingest and re-notify). Dismiss it instead, '
                      'then delete once expired.'
         }), 409
+    was_mqtt_active = bool(row.get('mqtt_include_active'))
     alertdb.delete_alert(alert_id)
+    if was_mqtt_active and cfg.env_bool('MQTT_ENABLED', False):
+        try:
+            import mqtt_pub
+            mqtt_pub.publish_active(force=True)
+        except Exception:
+            pass
     return jsonify({'ok': True})
 
 
@@ -1131,102 +1090,15 @@ def zone_geo():
 @app.route('/api/test-alert', methods=['POST'])
 @_require_admin_csrf
 def test_alert():
-    """Inject a configurable test alert (specific event type, polygon, dry-run)."""
+    """Inject, escalate/update, or cancel an in-depth synthetic test alert."""
     if not (request.content_type or '').startswith('application/json'):
         abort(415)
-    from ingest import IncomingAlert, ingest
-
     data = request.get_json(silent=True) or {}
-    eee = str(data.get('eee') or 'DMO').strip().upper()
-    if eee not in cfg.EVENT_CODE_NAMES:
-        return jsonify({'error': f"Unknown event code '{eee}'."}), 400
-
     try:
-        duration_mins = int(data.get('duration_mins', 15))
-    except (TypeError, ValueError):
-        return jsonify({'error': 'duration_mins must be an integer.'}), 400
-    duration_mins = max(0, min(240, duration_mins))
-
-    include_polygon = bool(data.get('include_polygon', False))
-    dry_run = bool(data.get('dry_run', False))
-
-    event_name = 'Test Message' if eee == 'DMO' else cfg.EVENT_CODE_NAMES[eee]
-    phen, sig = cfg.EEE_TO_VTEC.get(eee, ('XX', 'T'))
-    prio, _ = cfg.priority_for_eee(eee)
-    sev_map = {5: 'Extreme', 4: 'Severe', 3: 'Moderate', 2: 'Minor', 1: 'Minor'}
-
-    custom_headline = str(data.get('headline') or '').strip()[:240]
-    custom_desc = str(data.get('description') or '').strip()[:4000]
-
-    default_headline = (
-        'This is a test of the alert pipeline — notifications, map rendering, and integrations.'
-        if eee == 'DMO'
-        else f'[TEST] {event_name} — synthetic dashboard test alert.'
-    )
-    exp_note = (
-        'Marked expired immediately for history testing.'
-        if duration_mins == 0
-        else f'Expires in {duration_mins} minute{"s" if duration_mins != 1 else ""}.'
-    )
-    default_desc = (
-        f'Test {event_name} ({eee}) generated from the dashboard'
-        f'{" (dashboard-only dry run — notifications & MQTT skipped)" if dry_run else ""}. '
-        f'{exp_note} Automatically purged after 24 hours.'
-    )
-
-    now = time.time()
-    expires_ts = (now - 1) if duration_mins == 0 else (now + duration_mins * 60)
-    fips = sorted(cfg.filter_same_codes()) or ['026163']
-    geometry = _synthetic_polygon() if include_polygon else None
-    unique_seq = f'{int(now * 1000) % 100000000:08d}'
-
-    # Realistic sample IBW hazards, motion, and TTS instructions on severe test alerts
-    sample_hazards = None
-    sample_motion = None
-    sample_instr = 'This is a synthetic test alert — no protective action is required.'
-    if eee == 'TOR':
-        sample_hazards = {'tornado_detection': 'RADAR INDICATED', 'max_hail_in': 1.25}
-        sample_motion = {'from_deg': 245, 'toward_deg': 65, 'toward_compass': 'ENE',
-                         'speed_kt': 30, 'speed_mph': 35, 'lat': None, 'lon': None, 'track': []}
-        sample_instr = 'TEST ONLY — For a real Tornado Warning, move to a basement or interior room on the lowest floor.'
-    elif eee == 'SVR':
-        sample_hazards = {'tornado_detection': 'POSSIBLE', 'max_wind_mph': 65, 'max_hail_in': 1.0}
-        sample_motion = {'from_deg': 260, 'toward_deg': 80, 'toward_compass': 'E',
-                         'speed_kt': 40, 'speed_mph': 46, 'lat': None, 'lon': None, 'track': []}
-    elif eee == 'FFW':
-        sample_hazards = {'flash_flood_detection': 'RADAR INDICATED'}
-        sample_instr = 'TEST ONLY — Turn around, don\'t drown when encountering flooded roads.'
-    elif eee == 'EWW':
-        sample_hazards = {'max_wind_mph': 115}
-
-    alert_id = ingest(IncomingAlert(
-        source='test',
-        event_name=event_name,
-        issue_ts=now,
-        eee=eee,
-        vtec={'action': 'NEW', 'office': 'TEST', 'phen': phen, 'sig': sig,
-              'etn': '0000', 'key': f'TEST.{phen}.{sig}.{unique_seq}'},
-        fips=set(fips),
-        expires_ts=expires_ts,
-        headline=custom_headline or default_headline,
-        description=custom_desc or default_desc,
-        instruction=sample_instr,
-        geometry=geometry,
-        severity=sev_map.get(prio, 'Moderate'),
-        onset_ts=now,
-        is_test=True,
-        silent=dry_run,
-        hazards=sample_hazards,
-        storm_motion=sample_motion,
-    ))
-    return jsonify({
-        'id': alert_id,
-        'eee': eee,
-        'event_name': event_name,
-        'priority': prio,
-        'dry_run': dry_run,
-        'include_polygon': include_polygon,
-    })
+        result = test_sim.run_test_alert(data)
+    except test_sim.TestSimError as e:
+        return jsonify({'error': e.message}), e.status_code
+    return jsonify(result)
 
 
 # ── Admin Panel UI & Management API ───────────────────────────────────────────

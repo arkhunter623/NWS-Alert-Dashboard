@@ -462,3 +462,24 @@ if (a.eee === 'RWT') {
 return null;
 ```
 *(Need to re-test your monthly flow mid-month? Either send a `RMT` test from **Send test alert**, or click **Reset Monthly RMT Latch** under **Admin → Integrations (MQTT) → Advanced Options** so the next over-the-air `RWT` promotes again.)*
+
+---
+
+## 9. Testing End-to-End Automations with the Smart-Home Simulator
+
+Click **Send test alert** on the dashboard to open the **Test Alert & Smart-Home Simulator**. Every synthetic alert is unmistakably labeled **`[TEST]`** (`is_test: 1`) while populating realistic NWS warning text, `TIME...MOT...LOC` vectors, and Impact-Based Warning `hazards` tags so you can verify high-consequence Node-RED flows safely:
+
+1. **Tactical Scenario Presets & Custom IBW / Motion Controls**:
+   - **Tornado Scenarios**: *TOR Radar-Indicated*, *TOR Confirmed (LEO / Storm Spotter)* (`tornado_detection: "OBSERVED"`), *TOR PDS Confirmed* (`tornado_damage_threat: "CONSIDERABLE"`, `pds: true`), *TOR Emergency* (`tornado_damage_threat: "CATASTROPHIC"`, `pds: true`, `emergency: true`), and *TOR Near-Miss (~3.5 mi)*.
+   - **Polygon Proximity Modes (`LOCATION`)**:
+     - **Direct Hit (`inside`)** → `in_polygon: true`, `distance_mi: 0.0` (tests equipment auto-shutdowns & shelter-in-place triggers).
+     - **Near Miss (`near`)** → `in_polygon: false`, `distance_mi ≈ 3.5` (tests 5-mile buffer alerts without tripping direct-hit shutdowns).
+     - **Distant in County (`far`)** → `in_polygon: false`, `distance_mi ≈ 15.4` (verifies county-only awareness doesn't false-trip house shutdowns).
+     - **No Polygon (`none`)** → `has_geometry: false`, `in_polygon: null` (tests county-wide advisories & offline SAME radio-only failover).
+   - **Storm Motion & Spotter Attribution**: Pick any 16-point compass heading (`toward_compass`, `toward_deg`, meteorological `from_deg`, `speed_mph`, `speed_kt`, and upstream cell `[lat, lon]`) plus source attribution (*Law Enforcement & Storm Spotters*, *Emergency Management*, *Doppler Radar*, *Broadcast Media*, etc.).
+2. **Full Lifecycle Testing (`NEW` → `Escalate / Update` → `End (MQTT Clear)`)**:
+   - Once a test alert is active on the dashboard, click **`Escalate / Update`** right on the card (or choose `CON` in the modal) to upgrade e.g. `RADAR INDICATED` → `OBSERVED` (`PDS`) in place—emitting `kind: "update"` with `is_escalation: true` and `update_count: 1`.
+   - Click **`End (MQTT Clear)`** on the active test card (or choose `CAN` in the modal) to cancel it early and emit `{MQTT_TOPIC}/clear` (`clear_reason: "cancelled"`) so you can verify your Node-RED recovery / power-restore flows.
+   - Need to test stateful flows wired to retained `{MQTT_TOPIC}/active` (such as LED strips or Home Assistant sensors checking `any_observed_tornado` and `any_in_polygon`)? Check **Also include in retained MQTT `{topic}/active` rollup while active** in the simulator; ending or deleting the test alert immediately refreshes `{MQTT_TOPIC}/active` back to normal.
+3. **Tip for Node-RED `is_test` Guards**:
+   - Recipes 2–4 above include `if (a.is_test) return null;` so casual test clicks don't wake the house at 2 AM. When running a live drill against a specific Function node, either route tests to `nws-alerts/test` (`MQTT_TEST_TOPIC_MODE=separate`) with a parallel test input node wired into your flow, or use a Node-RED flow variable (`if (a.is_test && !flow.get('drill_mode')) return null;`).

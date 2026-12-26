@@ -76,6 +76,7 @@ class IncomingAlert:
     silent: bool = False             # dry-run: store + render map, skip external notifications/MQTT
     hazards: Optional[dict] = None   # IBW hazard tags (tornado_detection, max_wind_mph, ...)
     storm_motion: Optional[dict] = None
+    mqtt_include_active: bool = False  # opt-in for test alerts to appear in retained /active
 
 
 def _derive_eee(a: IncomingAlert) -> Optional[str]:
@@ -160,14 +161,18 @@ def _merge_fields(a: IncomingAlert, cand: dict, eee_in: Optional[str]) -> dict:
         if incoming.get(col) and not cand.get(col):
             fields[col] = incoming[col]
 
-    # Rich sources (NWWS/API) revise content in place when NWS reissues the
-    # alert. Only overwrite a value that was already present and actually
-    # changed — that is a true revision (a null→value fill above is mere
-    # enrichment). Radio is excluded so a sparse decode never clobbers text.
+    # Rich sources (NWWS/API/test) revise content in place when NWS reissues the
+    # alert (or an admin escalates/updates an active test alert). Radio is
+    # excluded so a sparse decode never clobbers text.
+    rich = a.source in ('nwws', 'api', 'test')
     revised = []
-    if a.source in ('nwws', 'api'):
+    if rich:
         for col in _CONTENT:
             val = incoming.get(col)
+            if a.source == 'test' and col == 'geometry' and val is None and cand.get('geometry'):
+                fields['geometry'] = None
+                revised.append('geometry')
+                continue
             if val is None or not cand.get(col) or val == cand[col]:
                 continue
             # Geometry differing only by re-serialization (key order, float
@@ -182,22 +187,30 @@ def _merge_fields(a: IncomingAlert, cand: dict, eee_in: Optional[str]) -> dict:
             revised.append(col)
 
     # Merge IBW hazard tags and storm motion vectors
-    merged_haz_json, haz_changed = haz_mod.merge_hazards(
-        cand.get('hazards'),
-        a.hazards,
-        overwrite=(a.source in ('nwws', 'api')),
-    )
-    if merged_haz_json and (haz_changed or not cand.get('hazards')):
-        fields['hazards'] = merged_haz_json
-        if cand.get('hazards') and a.source in ('nwws', 'api') and haz_changed:
-            revised.append('hazards')
+    if a.source == 'test' and a.hazards is not None:
+        norm_h = haz_mod.normalize_hazards(a.hazards)
+        new_haz_json = json.dumps(norm_h, sort_keys=True) if haz_mod.has_any_hazard(norm_h) else None
+        if new_haz_json != cand.get('hazards'):
+            fields['hazards'] = new_haz_json
+            if cand.get('hazards') or new_haz_json:
+                revised.append('hazards')
+    else:
+        merged_haz_json, haz_changed = haz_mod.merge_hazards(
+            cand.get('hazards'),
+            a.hazards,
+            overwrite=rich,
+        )
+        if merged_haz_json and (haz_changed or not cand.get('hazards')):
+            fields['hazards'] = merged_haz_json
+            if cand.get('hazards') and rich and haz_changed:
+                revised.append('hazards')
 
     if a.storm_motion:
         mot_json = json.dumps(a.storm_motion)
-        if not cand.get('storm_motion') or (
-            a.source in ('nwws', 'api') and mot_json != cand.get('storm_motion')
-        ):
+        if not cand.get('storm_motion') or (rich and mot_json != cand.get('storm_motion')):
             fields['storm_motion'] = mot_json
+    elif a.source == 'test' and cand.get('storm_motion') and (a.vtec or {}).get('action') not in ('CAN', 'EXP', 'UPG'):
+        fields['storm_motion'] = None
 
     # Rich sources upgrade a radio-generic event name ("Tornado Warning" from
     # dsame3 is fine, but NWS names are authoritative for unmapped events).
@@ -217,6 +230,9 @@ def _merge_fields(a: IncomingAlert, cand: dict, eee_in: Optional[str]) -> dict:
     if a.source not in sources:
         sources[a.source] = time.time()
         fields['sources'] = json.dumps(sources)
+
+    if a.mqtt_include_active and not cand.get('mqtt_include_active'):
+        fields['mqtt_include_active'] = 1
 
     # Time semantics
     action = (a.vtec or {}).get('action')
@@ -369,8 +385,8 @@ def _renotify_decision(cand: dict, fields: dict, row: dict, now: float, action,
         return False, escalation
     if mode == 'escalation' and not escalation:
         return False, False
-    interval = config.env_int('RENOTIFY_MIN_INTERVAL_SECS', 600)
-    if now - (cand.get('renotified_at') or 0) < interval:
+    interval = 0 if row.get('is_test') else config.env_int('RENOTIFY_MIN_INTERVAL_SECS', 600)
+    if interval and (now - (cand.get('renotified_at') or 0) < interval):
         return False, escalation
     return True, escalation
 
@@ -463,12 +479,19 @@ def ingest(a: IncomingAlert) -> str:
 
             if a.source == 'radio':
                 _touch_radio_sentinels()
+            if a.source == 'test' and 'geometry' in fields and row.get('geometry'):
+                map_file = _render_map(row)
+                if map_file:
+                    alertdb.set_map_file(alert_id, map_file)
+                    row['map_file'] = map_file
             alertdb._signal()
-            _publish_mqtt(row, 'update')
-            if action in ('CAN', 'EXP', 'UPG') and (
-                cand.get('mqtt_notified') or cand.get('notified_at')
-            ):
-                _publish_mqtt_clear(row, reason='cancelled')
+            if not a.silent:
+                if action not in ('CAN', 'EXP', 'UPG'):
+                    _publish_mqtt(row, 'update')
+                if action in ('CAN', 'EXP', 'UPG') and (
+                    cand.get('mqtt_notified') or cand.get('notified_at') or cand.get('is_test')
+                ):
+                    _publish_mqtt_clear(row, reason='cancelled')
 
             renotify_mapped = False
             if do_renotify:
@@ -530,6 +553,7 @@ def ingest(a: IncomingAlert) -> str:
             'storm_motion':   json.dumps(a.storm_motion) if a.storm_motion else None,
             'is_escalation':  int(init_esc),
             'mqtt_cleared':   0,
+            'mqtt_include_active': int(bool(a.mqtt_include_active)),
         }
         alertdb.insert_full(conn, row)
 

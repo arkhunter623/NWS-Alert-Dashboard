@@ -52,6 +52,7 @@ _MIGRATION_COLUMNS = [
     ('mqtt_notified', 'INTEGER DEFAULT 0'), # 1 if published to MQTT as a new alert
     ('mqtt_cleared', 'INTEGER DEFAULT 0'),  # 1 once /clear lifecycle event was emitted
     ('promoted_rmt', 'INTEGER DEFAULT 0'),  # 1 if 1st RWT of month was promoted to RMT on MQTT
+    ('mqtt_include_active', 'INTEGER DEFAULT 0'),  # 1 if a test alert opted into retained /active
 ]
 
 

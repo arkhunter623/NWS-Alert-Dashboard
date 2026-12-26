@@ -353,16 +353,19 @@ def should_publish_row(row: dict) -> bool:
 
 
 def _active_rows(now: float) -> list[dict]:
-    """Unexpired, non-test alert rows matching the MQTT filter for `/active`."""
+    """Unexpired alert rows matching the MQTT filter for `/active` (excludes test
+    alerts unless `mqtt_include_active` was explicitly opted into for testing)."""
     return [r for r in alertdb.get_alerts(100)
             if r.get('expires_at') and r['expires_at'] > now
-            and not r.get('is_test') and should_publish_row(r)]
+            and (not r.get('is_test') or r.get('mqtt_include_active'))
+            and should_publish_row(r)]
 
 
 def _active_sig(rows: list[dict]) -> tuple:
     """Change-detection signature for an active set."""
     return tuple(sorted(
         (r['id'], round(r['expires_at']), int(r.get('update_count') or 0),
+         int(r.get('is_escalation') or 0),
          bool(r.get('audio_file')), bool(r.get('transcript')))
         for r in rows
     ))

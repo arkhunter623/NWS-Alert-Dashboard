@@ -122,67 +122,257 @@
 
 {% if can_manage %}
 <div class="modal-backdrop" id="test-modal" style="display:none" onclick="onModalBackdrop(event)">
-  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="test-modal-title">
+  <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="test-modal-title">
     <div class="modal-header">
-      <span class="modal-title" id="test-modal-title">Send Test Alert</span>
+      <span class="modal-title" id="test-modal-title">Test Alert &amp; Smart-Home Simulator</span>
       <button class="modal-close" type="button" onclick="closeTestModal()" aria-label="Close">&times;</button>
     </div>
 
     <div class="preset-bar">
-      <span class="preset-label">Quick pick:</span>
-      <button type="button" class="preset-chip" onclick="pickTestPreset('TOR')">TOR Tornado</button>
-      <button type="button" class="preset-chip" onclick="pickTestPreset('SVR')">SVR T-Storm</button>
-      <button type="button" class="preset-chip" onclick="pickTestPreset('FFW')">FFW Flash Flood</button>
-      <button type="button" class="preset-chip" onclick="pickTestPreset('WSW')">WSW Winter</button>
-      <button type="button" class="preset-chip" onclick="pickTestPreset('EHW')">EHW Heat</button>
-      <button type="button" class="preset-chip" onclick="pickTestPreset('DMO')">DMO Demo</button>
+      <span class="preset-label">Tactical Scenarios:</span>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('tor_observed_leo')">TOR Confirmed (LEO/Spotter)</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('tor_pds')">TOR PDS Confirmed</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('tor_emergency')">TOR Emergency</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('tor_radar')">TOR Radar</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('tor_nearmiss')">TOR Near-Miss (~3.5 mi)</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('svr_destructive')">SVR Destructive (85 mph / 2.75&quot;)</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('svr_standard')">SVR 65 mph + TOR Possible</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('ffw_emergency')">FFW Emergency</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('sqw_significant')">SQW Whiteout</button>
+      <button type="button" class="preset-chip" onclick="applyTestScenario('rmt_monthly')">RMT Monthly</button>
     </div>
 
     <form id="test-alert-form" onsubmit="submitTestAlert(event)">
-      <div class="form-row-2">
+      <div class="form-row-2" id="test-lifecycle-row">
         <div class="form-field">
-          <label class="form-label" for="test-eee">Alert Event Type</label>
-          <select class="form-input" id="test-eee" onchange="onTestEventChange()"></select>
-        </div>
-        <div class="form-field">
-          <label class="form-label" for="test-duration">Duration</label>
-          <select class="form-input" id="test-duration">
-            <option value="5">5 minutes</option>
-            <option value="15" selected>15 minutes (default)</option>
-            <option value="30">30 minutes</option>
-            <option value="60">60 minutes</option>
-            <option value="0">Expired immediately (history test)</option>
+          <label class="form-label" for="test-action">Lifecycle Action</label>
+          <select class="form-input" id="test-action" onchange="onTestActionChange()">
+            <option value="NEW" selected>NEW — Issue New Test Alert</option>
+            <option value="CON">CON — Update / Escalate Active Test Alert</option>
+            <option value="CAN">CAN — Cancel Active Test Alert (emits MQTT /clear)</option>
           </select>
         </div>
+        <div class="form-field" id="test-target-wrap" style="display:none">
+          <label class="form-label" for="test-target-id">Target Active Test Alert</label>
+          <select class="form-input" id="test-target-id" onchange="onTestTargetChange()"></select>
+        </div>
       </div>
 
-      <div class="test-prio-line">
-        Routed Priority: <span id="test-prio-badge" class="badge">MODERATE</span>
-      </div>
+      <div id="test-config-fields">
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label" for="test-eee">Alert Event Type</label>
+            <select class="form-input" id="test-eee" onchange="onTestEventChange(true)"></select>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="test-duration">Duration</label>
+            <select class="form-input" id="test-duration" onchange="updateTestPreview()">
+              <option value="5">5 minutes</option>
+              <option value="15" selected>15 minutes (default)</option>
+              <option value="30">30 minutes</option>
+              <option value="60">60 minutes</option>
+              <option value="0">Expired immediately (history test)</option>
+            </select>
+          </div>
+        </div>
 
-      <div class="form-field">
-        <label class="form-label" for="test-headline">Custom Headline (optional)</label>
-        <input class="form-input" type="text" id="test-headline" maxlength="240"
-               placeholder="Leave blank for default test headline">
-      </div>
+        <div class="test-prio-line">
+          Routed Priority: <span id="test-prio-badge" class="badge">MODERATE</span>
+          <span class="test-safety-note">Always tagged <strong>[TEST]</strong> with <code>is_test: 1</code></span>
+        </div>
 
-      <div class="form-field">
-        <label class="form-label" for="test-desc">Custom Alert Text (optional)</label>
-        <textarea class="form-input" id="test-desc" rows="2" maxlength="4000"
-                  placeholder="Leave blank for default test body"></textarea>
-      </div>
+        <div class="form-row-2">
+          <div class="form-field">
+            <label class="form-label" for="test-poly-mode">Polygon &amp; Home Proximity (<code>LOCATION</code>)</label>
+            <select class="form-input" id="test-poly-mode" onchange="updateTestPreview()">
+              <option value="inside" selected>Direct Hit — Encloses Home (in_polygon: true, 0.0 mi)</option>
+              <option value="near">Near Miss — ~3.5 mi Away (in_polygon: false, &le;5 mi)</option>
+              <option value="far">Distant in County — ~15 mi Away (in_polygon: false)</option>
+              <option value="none">No Polygon — County / Radio Failover (in_polygon: null)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="test-spotter">Confirmation / Spotter Source</label>
+            <select class="form-input" id="test-spotter" onchange="updateTestPreview()">
+              <option value="radar">Doppler Radar Indicated</option>
+              <option value="leo_spotters">Law Enforcement &amp; Trained Storm Spotters</option>
+              <option value="leo">Law Enforcement Confirmed</option>
+              <option value="spotters">Trained Weather Spotters</option>
+              <option value="em_leo">Law Enforcement &amp; Emergency Management</option>
+              <option value="em">County Emergency Management</option>
+              <option value="broadcast">Broadcast Media / Storm Chasers</option>
+              <option value="public">Public Reports</option>
+              <option value="gauges">Automated Rain Gauges &amp; Radar</option>
+            </select>
+          </div>
+        </div>
 
-      <label class="check-row">
-        <input type="checkbox" id="test-polygon" checked>
-        <span>Generate synthetic warning polygon around home <code>LOCATION</code> (tests map &amp; radar)</span>
-      </label>
+        <details class="sim-details" id="test-ibw-details" open>
+          <summary class="sim-details-summary">IBW Hazard Tags, PDS / Emergency &amp; Storm Motion Vector</summary>
+          <div class="sim-details-body">
+            <div class="form-row-3">
+              <div class="form-field">
+                <label class="form-label" for="test-mot-dir">Storm Heading (Toward)</label>
+                <select class="form-input" id="test-mot-dir" onchange="updateTestPreview()">
+                  <option value="NONE">Stationary / None</option>
+                  <option value="N">N (0&deg; &middot; from S 180&deg;)</option>
+                  <option value="NNE">NNE (22&deg; &middot; from SSW 202&deg;)</option>
+                  <option value="NE">NE (45&deg; &middot; from SW 225&deg;)</option>
+                  <option value="ENE" selected>ENE (68&deg; &middot; from WSW 248&deg;)</option>
+                  <option value="E">E (90&deg; &middot; from W 270&deg;)</option>
+                  <option value="ESE">ESE (112&deg; &middot; from WNW 292&deg;)</option>
+                  <option value="SE">SE (135&deg; &middot; from NW 315&deg;)</option>
+                  <option value="SSE">SSE (158&deg; &middot; from NNW 338&deg;)</option>
+                  <option value="S">S (180&deg; &middot; from N 0&deg;)</option>
+                  <option value="SSW">SSW (202&deg; &middot; from NNE 22&deg;)</option>
+                  <option value="SW">SW (225&deg; &middot; from NE 45&deg;)</option>
+                  <option value="WSW">WSW (248&deg; &middot; from ENE 68&deg;)</option>
+                  <option value="W">W (270&deg; &middot; from E 90&deg;)</option>
+                  <option value="WNW">WNW (292&deg; &middot; from ESE 112&deg;)</option>
+                  <option value="NW">NW (315&deg; &middot; from SE 135&deg;)</option>
+                  <option value="NNW">NNW (338&deg; &middot; from SSE 158&deg;)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-mot-spd">Storm Speed (MPH)</label>
+                <input class="form-input" type="number" id="test-mot-spd" min="5" max="120" value="35" oninput="updateTestPreview()">
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-tor-det">Tornado Detection</label>
+                <select class="form-input" id="test-tor-det" onchange="updateTestPreview()">
+                  <option value="">None</option>
+                  <option value="POSSIBLE">POSSIBLE</option>
+                  <option value="RADAR INDICATED">RADAR INDICATED</option>
+                  <option value="OBSERVED">OBSERVED (On Ground)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row-4">
+              <div class="form-field">
+                <label class="form-label" for="test-tor-threat">Tornado Threat</label>
+                <select class="form-input" id="test-tor-threat" onchange="onThreatAutoFlags()">
+                  <option value="">None (Base)</option>
+                  <option value="CONSIDERABLE">CONSIDERABLE (PDS)</option>
+                  <option value="CATASTROPHIC">CATASTROPHIC (Emerg)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-svr-threat">T-Storm Threat</label>
+                <select class="form-input" id="test-svr-threat" onchange="updateTestPreview()">
+                  <option value="">None (Base)</option>
+                  <option value="CONSIDERABLE">CONSIDERABLE (70+ mph)</option>
+                  <option value="DESTRUCTIVE">DESTRUCTIVE (80+ mph)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-wind">Max Wind (MPH)</label>
+                <input class="form-input" type="number" id="test-wind" min="10" max="250" placeholder="None" oninput="updateTestPreview()">
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-hail">Max Hail Size</label>
+                <select class="form-input" id="test-hail" onchange="updateTestPreview()">
+                  <option value="">None</option>
+                  <option value="0.75">0.75&quot; (Penny)</option>
+                  <option value="0.88">0.88&quot; (Nickel)</option>
+                  <option value="1.00">1.00&quot; (Quarter)</option>
+                  <option value="1.25">1.25&quot; (Half Dollar)</option>
+                  <option value="1.50">1.50&quot; (Ping Pong)</option>
+                  <option value="1.75">1.75&quot; (Golf Ball)</option>
+                  <option value="2.00">2.00&quot; (Hen Egg)</option>
+                  <option value="2.50">2.50&quot; (Tennis Ball)</option>
+                  <option value="2.75">2.75&quot; (Baseball)</option>
+                  <option value="3.00">3.00&quot; (Teacup)</option>
+                  <option value="4.00">4.00&quot; (Softball)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row-4">
+              <div class="form-field">
+                <label class="form-label" for="test-ff-det">Flash Flood Det.</label>
+                <select class="form-input" id="test-ff-det" onchange="updateTestPreview()">
+                  <option value="">None</option>
+                  <option value="RADAR INDICATED">RADAR INDICATED</option>
+                  <option value="RADAR AND GAUGE INDICATED">RADAR &amp; GAUGE</option>
+                  <option value="OBSERVED">OBSERVED</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-ff-threat">Flash Flood Threat</label>
+                <select class="form-input" id="test-ff-threat" onchange="onThreatAutoFlags()">
+                  <option value="">None (Base)</option>
+                  <option value="CONSIDERABLE">CONSIDERABLE</option>
+                  <option value="CATASTROPHIC">CATASTROPHIC (Emerg)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-sq-impact">Snow Squall</label>
+                <select class="form-input" id="test-sq-impact" onchange="updateTestPreview()">
+                  <option value="">None</option>
+                  <option value="GENERAL">GENERAL</option>
+                  <option value="SIGNIFICANT">SIGNIFICANT</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="test-ws-det">Waterspout</label>
+                <select class="form-input" id="test-ws-det" onchange="updateTestPreview()">
+                  <option value="">None</option>
+                  <option value="POSSIBLE">POSSIBLE</option>
+                  <option value="RADAR INDICATED">RADAR INDICATED</option>
+                  <option value="OBSERVED">OBSERVED</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="sim-flag-row">
+              <label class="check-row" style="margin-bottom:0">
+                <input type="checkbox" id="test-pds" onchange="updateTestPreview()">
+                <span><strong>PDS</strong> — Particularly Dangerous Situation (<code>pds: true</code>)</span>
+              </label>
+              <label class="check-row" style="margin-bottom:0">
+                <input type="checkbox" id="test-emerg" onchange="updateTestPreview()">
+                <span><strong>EMERGENCY</strong> — Tornado / Flash Flood Emergency (<code>emergency: true</code>)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <details class="sim-details">
+          <summary class="sim-details-summary">Optional Custom Text Overrides (leave blank for realistic [TEST] NWS bulletin)</summary>
+          <div class="sim-details-body">
+            <div class="form-field">
+              <label class="form-label" for="test-headline">Custom Headline (optional)</label>
+              <input class="form-input" type="text" id="test-headline" maxlength="240"
+                     placeholder="Auto-generated [TEST] NWS headline with spotter source &amp; storm motion">
+            </div>
+            <div class="form-field">
+              <label class="form-label" for="test-desc">Custom Alert Text (optional)</label>
+              <textarea class="form-input" id="test-desc" rows="2" maxlength="4000"
+                        placeholder="Auto-generated [TEST] NWS WHAT/HAZARD/SOURCE bulletin + TIME...MOT...LOC &amp; IBW tags"></textarea>
+            </div>
+            <div class="form-field" style="margin-bottom:0">
+              <label class="form-label" for="test-instr">Custom Protective / TTS Instruction (optional)</label>
+              <input class="form-input" type="text" id="test-instr" maxlength="1500"
+                     placeholder="Auto-generated TEST ONLY protective instruction">
+            </div>
+          </div>
+        </details>
+
+        <label class="check-row">
+          <input type="checkbox" id="test-mqtt-active" onchange="updateTestPreview()">
+          <span>Also include in retained MQTT <code>{topic}/active</code> rollup while active (tests stateful LED &amp; Home Assistant flows)</span>
+        </label>
+      </div>
 
       <label class="check-row">
         <input type="checkbox" id="test-dryrun" onchange="updateDryRunHint()">
         <span>Dashboard-only dry run (skip external notifications, Web Push &amp; MQTT)</span>
       </label>
 
-      <div id="test-mode-hint" class="auth-alert err" style="margin-top:.75rem;margin-bottom:0">
+      <div class="sim-preview" id="test-mqtt-preview"></div>
+
+      <div id="test-mode-hint" class="auth-alert err" style="margin-top:.65rem;margin-bottom:0">
         Live pipeline mode: fires real notifications (Apprise, Web Push, and MQTT) prefixed with <strong>[TEST]</strong>.
       </div>
 

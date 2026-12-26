@@ -101,11 +101,79 @@ function technicalHtml(a) {
   return rows.length ? `<div class="alert-technical">${rows.join('')}</div>` : '';
 }
 
+const _HAIL_LABELS = {
+  '0.25': 'Pea', '0.5': 'Marble', '0.75': 'Penny', '0.88': 'Nickel',
+  '1': 'Quarter', '1.25': 'Half Dollar', '1.5': 'Ping Pong',
+  '1.75': 'Golf Ball', '2': 'Hen Egg', '2.5': 'Tennis Ball',
+  '2.75': 'Baseball', '3': 'Teacup', '4': 'Softball',
+};
+
+function _parseJsonObj(val) {
+  if (!val) return null;
+  if (typeof val === 'object') return val;
+  try { return JSON.parse(val); } catch (_) { return null; }
+}
+
+function ibwChipsHtml(a) {
+  const h = _parseJsonObj(a.hazards) || {};
+  const m = _parseJsonObj(a.storm_motion);
+  const chips = [];
+
+  if (h.emergency) chips.push(['crit', 'EMERGENCY']);
+  if (h.pds) chips.push(['crit', 'PDS']);
+  if (a.is_escalation && !h.emergency && !h.pds) chips.push(['crit', 'ESCALATED']);
+
+  if (h.tornado_detection) {
+    const cls = h.tornado_detection === 'OBSERVED' ? 'crit'
+              : (h.tornado_detection === 'RADAR INDICATED' ? 'high' : 'mod');
+    chips.push([cls, `TORNADO: ${h.tornado_detection}`]);
+  }
+  if (h.tornado_damage_threat) {
+    chips.push(['crit', `TOR THREAT: ${h.tornado_damage_threat}`]);
+  }
+  if (h.thunderstorm_damage_threat) {
+    const cls = h.thunderstorm_damage_threat === 'DESTRUCTIVE' ? 'crit' : 'high';
+    chips.push([cls, `SVR THREAT: ${h.thunderstorm_damage_threat}`]);
+  }
+  if (h.flash_flood_detection) {
+    const cls = h.flash_flood_detection === 'OBSERVED' ? 'crit' : 'high';
+    chips.push([cls, `FLOOD: ${h.flash_flood_detection}`]);
+  }
+  if (h.flash_flood_damage_threat) {
+    const cls = h.flash_flood_damage_threat === 'CATASTROPHIC' ? 'crit' : 'high';
+    chips.push([cls, `FLOOD THREAT: ${h.flash_flood_damage_threat}`]);
+  }
+  if (h.snow_squall_impact) {
+    chips.push([h.snow_squall_impact === 'SIGNIFICANT' ? 'high' : 'mod',
+                `SQUALL: ${h.snow_squall_impact}`]);
+  }
+  if (h.waterspout_detection) {
+    chips.push(['mod', `WATERSPOUT: ${h.waterspout_detection}`]);
+  }
+  if (h.max_wind_mph) {
+    const cls = h.max_wind_mph >= 80 ? 'crit' : (h.max_wind_mph >= 65 ? 'high' : '');
+    chips.push([cls, `WIND: ${h.max_wind_mph} MPH`]);
+  }
+  if (h.max_hail_in) {
+    const lbl = _HAIL_LABELS[String(Number(h.max_hail_in))];
+    const cls = h.max_hail_in >= 2.0 ? 'crit' : (h.max_hail_in >= 1.25 ? 'high' : '');
+    chips.push([cls, `HAIL: ${h.max_hail_in}"${lbl ? ' (' + lbl + ')' : ''}`]);
+  }
+  if (m && m.toward_compass && m.speed_mph) {
+    chips.push(['', `MOVING ${m.toward_compass} @ ${m.speed_mph} MPH`]);
+  }
+
+  if (!chips.length) return '';
+  return `<div class="ibw-chips">${chips.map(([cls, txt]) =>
+    `<span class="ibw-chip${cls ? ' ' + cls : ''}">${esc(txt)}</span>`
+  ).join('')}</div>`;
+}
+
 function headlineHtml(a) {
   const headline = (a.headline || '').trim();
   const headDiv  = headline ? `<div class="headline">${esc(headline)}</div>` : '';
   const areasDiv = a.areas ? `<div class="areas-line">${esc(a.areas)}</div>` : '';
-  return headDiv + areasDiv;
+  return headDiv + areasDiv + ibwChipsHtml(a);
 }
 
 function detailsHtml(a) {
@@ -443,6 +511,12 @@ function cardActionsHtml(a, active) {
   const btns = [];
   if (active && !a.is_test) {
     btns.push(`<button class="dismiss-btn" data-id="${esc(a.id)}" onclick="dismissAlert(this)" title="Hide this active alert without causing re-notification">Dismiss</button>`);
+  } else if (active && a.is_test) {
+    if (a.vtec_key) {
+      btns.push(`<button class="dismiss-btn" data-id="${esc(a.id)}" onclick="openTestModalForUpdate(this.dataset.id)" title="Escalate or revise this active test alert in place (fires MQTT kind='update')">Escalate / Update</button>`);
+      btns.push(`<button class="dismiss-btn" data-id="${esc(a.id)}" onclick="cancelTestAlert(this)" title="Cancel this test alert early and emit MQTT /clear (clear_reason='cancelled')">End (MQTT Clear)</button>`);
+    }
+    btns.push(`<button class="dismiss-btn delete-btn" data-id="${esc(a.id)}" onclick="deleteAlert(this)" title="Permanently delete test alert and its map file">Delete</button>`);
   } else {
     if (!a.is_test) {
       btns.push(`<button class="dismiss-btn" data-id="${esc(a.id)}" onclick="dismissAlert(this)" title="Hide from dashboard (restorable in Admin)">Dismiss</button>`);
@@ -662,9 +736,96 @@ function onHideRwtChange(cb) {
   render(allAlerts);
 }
 
-// ── Configurable Test Alert Modal ────────────────────────────────────────────
+// ── Configurable Test Alert & Smart-Home Simulator Modal ─────────────────────
 const _TEST_PRIO_MAP = {};
 let _testSelectBuilt = false;
+
+const _COMPASS_DEG_MAP = {
+  N: 0, NNE: 22, NE: 45, ENE: 68, E: 90, ESE: 112, SE: 135, SSE: 158,
+  S: 180, SSW: 202, SW: 225, WSW: 248, W: 270, WNW: 292, NW: 315, NNW: 338,
+};
+
+const _TEST_SCENARIOS = {
+  tor_observed_leo: {
+    eee: 'TOR', poly: 'inside', spotter: 'leo_spotters', dir: 'NE', spd: 40,
+    torDet: 'OBSERVED', torThreat: '', svrThreat: '', wind: '', hail: '1.75',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: false, emerg: false,
+  },
+  tor_pds: {
+    eee: 'TOR', poly: 'inside', spotter: 'leo_spotters', dir: 'ENE', spd: 45,
+    torDet: 'OBSERVED', torThreat: 'CONSIDERABLE', svrThreat: '', wind: '', hail: '2.50',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: true, emerg: false,
+  },
+  tor_emergency: {
+    eee: 'TOR', poly: 'inside', spotter: 'em_leo', dir: 'ENE', spd: 50,
+    torDet: 'OBSERVED', torThreat: 'CATASTROPHIC', svrThreat: '', wind: '', hail: '2.75',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: true, emerg: true,
+  },
+  tor_radar: {
+    eee: 'TOR', poly: 'inside', spotter: 'radar', dir: 'ENE', spd: 35,
+    torDet: 'RADAR INDICATED', torThreat: '', svrThreat: '', wind: '', hail: '1.25',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: false, emerg: false,
+  },
+  tor_nearmiss: {
+    eee: 'TOR', poly: 'near', spotter: 'spotters', dir: 'N', spd: 30,
+    torDet: 'OBSERVED', torThreat: '', svrThreat: '', wind: '', hail: '1.50',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: false, emerg: false,
+  },
+  svr_destructive: {
+    eee: 'SVR', poly: 'inside', spotter: 'spotters', dir: 'E', spd: 50,
+    torDet: 'POSSIBLE', torThreat: '', svrThreat: 'DESTRUCTIVE', wind: '85', hail: '2.75',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: false, emerg: false,
+  },
+  svr_standard: {
+    eee: 'SVR', poly: 'inside', spotter: 'radar', dir: 'E', spd: 40,
+    torDet: 'POSSIBLE', torThreat: '', svrThreat: '', wind: '65', hail: '1.00',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: false, emerg: false,
+  },
+  ffw_emergency: {
+    eee: 'FFW', poly: 'inside', spotter: 'em_leo', dir: 'NONE', spd: 20,
+    torDet: '', torThreat: '', svrThreat: '', wind: '', hail: '',
+    ffDet: 'OBSERVED', ffThreat: 'CATASTROPHIC', sq: '', ws: '', pds: false, emerg: true,
+  },
+  sqw_significant: {
+    eee: 'SQW', poly: 'inside', spotter: 'radar', dir: 'SE', spd: 45,
+    torDet: '', torThreat: '', svrThreat: '', wind: '50', hail: '',
+    ffDet: '', ffThreat: '', sq: 'SIGNIFICANT', ws: '', pds: false, emerg: false,
+  },
+  rmt_monthly: {
+    eee: 'RMT', poly: 'none', spotter: 'radar', dir: 'NONE', spd: 25,
+    torDet: '', torThreat: '', svrThreat: '', wind: '', hail: '',
+    ffDet: '', ffThreat: '', sq: '', ws: '', pds: false, emerg: false,
+  },
+};
+
+function _setVal(id, val) {
+  const el = document.getElementById(id);
+  if (el) el.value = val ?? '';
+}
+
+function _setChk(id, val) {
+  const el = document.getElementById(id);
+  if (el) el.checked = !!val;
+}
+
+function _activeTestAlerts() {
+  const now = Date.now() / 1000;
+  return allAlerts.filter(a => a.is_test && a.vtec_key && a.expires_at && a.expires_at > now);
+}
+
+function _populateTargetSelect(preferredId) {
+  const sel = document.getElementById('test-target-id');
+  if (!sel) return;
+  const list = _activeTestAlerts();
+  if (!list.length) {
+    sel.innerHTML = '<option value="">(No active test alerts found — issue a NEW test first)</option>';
+    return;
+  }
+  sel.innerHTML = list.map(a =>
+    `<option value="${esc(a.id)}"${a.id === preferredId ? ' selected' : ''}>` +
+    `${esc(a.eee || '?')} — ${esc(a.event_name)} (${esc(fmtClock(a.alert_time))})</option>`
+  ).join('');
+}
 
 function _ensureTestSelect() {
   if (_testSelectBuilt) return;
@@ -679,10 +840,50 @@ function _ensureTestSelect() {
     `</optgroup>`
   ).join('');
   _testSelectBuilt = true;
-  onTestEventChange();
+  applyTestScenario('tor_radar');
 }
 
-function onTestEventChange() {
+function _applyEventDefaults(eee) {
+  if (eee === 'TOR') applyTestScenario('tor_radar', true);
+  else if (eee === 'SVR') applyTestScenario('svr_standard', true);
+  else if (eee === 'FFW') {
+    _setVal('test-poly-mode', 'inside'); _setVal('test-spotter', 'gauges');
+    _setVal('test-mot-dir', 'NONE');
+    _setVal('test-tor-det', ''); _setVal('test-tor-threat', ''); _setVal('test-svr-threat', '');
+    _setVal('test-wind', ''); _setVal('test-hail', '');
+    _setVal('test-ff-det', 'RADAR INDICATED'); _setVal('test-ff-threat', '');
+    _setVal('test-sq-impact', ''); _setVal('test-ws-det', '');
+    _setChk('test-pds', false); _setChk('test-emerg', false);
+  } else if (eee === 'SQW') applyTestScenario('sqw_significant', true);
+  else if (eee === 'EWW') {
+    _setVal('test-poly-mode', 'inside'); _setVal('test-spotter', 'radar');
+    _setVal('test-mot-dir', 'E'); _setVal('test-mot-spd', '65');
+    _setVal('test-tor-det', ''); _setVal('test-tor-threat', ''); _setVal('test-svr-threat', '');
+    _setVal('test-wind', '115'); _setVal('test-hail', '');
+    _setVal('test-ff-det', ''); _setVal('test-ff-threat', '');
+    _setVal('test-sq-impact', ''); _setVal('test-ws-det', '');
+    _setChk('test-pds', false); _setChk('test-emerg', false);
+  } else if (eee === 'SMW') {
+    _setVal('test-poly-mode', 'inside'); _setVal('test-spotter', 'radar');
+    _setVal('test-mot-dir', 'SE'); _setVal('test-mot-spd', '35');
+    _setVal('test-tor-det', ''); _setVal('test-tor-threat', ''); _setVal('test-svr-threat', '');
+    _setVal('test-wind', '50'); _setVal('test-hail', '0.75');
+    _setVal('test-ff-det', ''); _setVal('test-ff-threat', '');
+    _setVal('test-sq-impact', ''); _setVal('test-ws-det', 'POSSIBLE');
+    _setChk('test-pds', false); _setChk('test-emerg', false);
+  } else {
+    _setVal('test-poly-mode', TEST_EEE.has(eee) ? 'none' : 'inside');
+    _setVal('test-spotter', 'radar');
+    _setVal('test-mot-dir', 'NONE');
+    _setVal('test-tor-det', ''); _setVal('test-tor-threat', ''); _setVal('test-svr-threat', '');
+    _setVal('test-wind', ''); _setVal('test-hail', '');
+    _setVal('test-ff-det', ''); _setVal('test-ff-threat', '');
+    _setVal('test-sq-impact', ''); _setVal('test-ws-det', '');
+    _setChk('test-pds', false); _setChk('test-emerg', false);
+  }
+}
+
+function onTestEventChange(resetDefaults) {
   const sel = document.getElementById('test-eee');
   const badge = document.getElementById('test-prio-badge');
   if (!sel || !badge) return;
@@ -690,36 +891,263 @@ function onTestEventChange() {
   const cls = PC(prio);
   badge.textContent = `${PL(prio)} (P${prio})`;
   badge.className = `badge ${cls}`;
+  if (resetDefaults) _applyEventDefaults(sel.value);
+  updateTestPreview();
 }
 
-function pickTestPreset(code) {
+function applyTestScenario(key, keepEvent) {
   _ensureTestSelect();
-  const sel = document.getElementById('test-eee');
-  if (sel) {
-    sel.value = code;
-    onTestEventChange();
+  const s = _TEST_SCENARIOS[key];
+  if (!s) return;
+  const actSel = document.getElementById('test-action');
+  if (actSel && actSel.value === 'CAN') {
+    actSel.value = 'NEW';
+    onTestActionChange();
   }
+  if (!keepEvent && s.eee) {
+    const sel = document.getElementById('test-eee');
+    if (sel && !sel.disabled) sel.value = s.eee;
+  }
+  _setVal('test-poly-mode', s.poly);
+  _setVal('test-spotter', s.spotter);
+  _setVal('test-mot-dir', s.dir);
+  _setVal('test-mot-spd', s.spd);
+  _setVal('test-tor-det', s.torDet);
+  _setVal('test-tor-threat', s.torThreat);
+  _setVal('test-svr-threat', s.svrThreat);
+  _setVal('test-wind', s.wind);
+  _setVal('test-hail', s.hail);
+  _setVal('test-ff-det', s.ffDet);
+  _setVal('test-ff-threat', s.ffThreat);
+  _setVal('test-sq-impact', s.sq);
+  _setVal('test-ws-det', s.ws);
+  _setChk('test-pds', s.pds);
+  _setChk('test-emerg', s.emerg);
+  onTestEventChange(false);
+}
+
+function onThreatAutoFlags() {
+  const tt = (document.getElementById('test-tor-threat') || {}).value || '';
+  const ft = (document.getElementById('test-ff-threat') || {}).value || '';
+  if (tt === 'CATASTROPHIC' || ft === 'CATASTROPHIC') {
+    _setChk('test-emerg', true);
+    if (tt === 'CATASTROPHIC') _setChk('test-pds', true);
+  } else if (tt === 'CONSIDERABLE') {
+    _setChk('test-pds', true);
+  }
+  updateTestPreview();
+}
+
+function onTestActionChange(preferredId) {
+  const action = (document.getElementById('test-action') || {}).value || 'NEW';
+  const targetWrap = document.getElementById('test-target-wrap');
+  const cfgWrap = document.getElementById('test-config-fields');
+  const eeeSel = document.getElementById('test-eee');
+  const submitBtn = document.getElementById('test-submit-btn');
+
+  if (action === 'NEW') {
+    if (targetWrap) targetWrap.style.display = 'none';
+    if (cfgWrap) cfgWrap.style.display = '';
+    if (eeeSel) eeeSel.disabled = false;
+    if (submitBtn) submitBtn.textContent = 'Send Test Alert';
+  } else {
+    if (targetWrap) targetWrap.style.display = '';
+    _populateTargetSelect(preferredId);
+    if (cfgWrap) cfgWrap.style.display = action === 'CAN' ? 'none' : '';
+    if (eeeSel) eeeSel.disabled = true;
+    onTestTargetChange();
+    if (submitBtn) {
+      submitBtn.textContent = action === 'CAN'
+        ? 'Cancel Test & Send MQTT /clear'
+        : 'Send Test Update / Escalation';
+    }
+  }
+  updateTestPreview();
+}
+
+function onTestTargetChange() {
+  const action = (document.getElementById('test-action') || {}).value || 'NEW';
+  if (action === 'NEW') return;
+  const tid = (document.getElementById('test-target-id') || {}).value || '';
+  const row = allAlerts.find(x => x.id === tid);
+  if (!row) return;
+  const eeeSel = document.getElementById('test-eee');
+  if (eeeSel && row.eee) {
+    eeeSel.value = row.eee;
+    onTestEventChange(false);
+  }
+}
+
+function _collectTestHazards() {
+  const windRaw = ((document.getElementById('test-wind') || {}).value || '').trim();
+  const hailRaw = ((document.getElementById('test-hail') || {}).value || '').trim();
+  return {
+    tornado_detection: (document.getElementById('test-tor-det') || {}).value || null,
+    tornado_damage_threat: (document.getElementById('test-tor-threat') || {}).value || null,
+    thunderstorm_damage_threat: (document.getElementById('test-svr-threat') || {}).value || null,
+    flash_flood_detection: (document.getElementById('test-ff-det') || {}).value || null,
+    flash_flood_damage_threat: (document.getElementById('test-ff-threat') || {}).value || null,
+    snow_squall_impact: (document.getElementById('test-sq-impact') || {}).value || null,
+    waterspout_detection: (document.getElementById('test-ws-det') || {}).value || null,
+    max_wind_mph: windRaw ? parseInt(windRaw, 10) : null,
+    max_hail_in: hailRaw ? parseFloat(hailRaw) : null,
+    pds: !!(document.getElementById('test-pds') || {}).checked,
+    emergency: !!(document.getElementById('test-emerg') || {}).checked,
+  };
+}
+
+function _collectTestMotion() {
+  const dir = (document.getElementById('test-mot-dir') || {}).value || 'NONE';
+  if (!dir || dir === 'NONE') return {toward_compass: 'NONE'};
+  const spd = parseInt((document.getElementById('test-mot-spd') || {}).value || '35', 10) || 35;
+  return {toward_compass: dir, speed_mph: spd};
+}
+
+function updateTestPreview() {
+  const box = document.getElementById('test-mqtt-preview');
+  if (!box) return;
+  const action = (document.getElementById('test-action') || {}).value || 'NEW';
+  const eee = (document.getElementById('test-eee') || {}).value || 'TOR';
+  const dry = !!(document.getElementById('test-dryrun') || {}).checked;
+  if (dry) {
+    box.innerHTML = '<strong>MQTT Preview:</strong> <em>Skipped (dashboard-only dry run checked).</em>';
+    return;
+  }
+  if (action === 'CAN') {
+    box.innerHTML = '<strong>MQTT Preview:</strong> Publishes <code>{topic}/clear</code> with ' +
+      '<code>kind: "clear"</code>, <code>clear_reason: "cancelled"</code>, <code>is_test: 1</code> ' +
+      '+ refreshes retained <code>{topic}/active</code>.';
+    return;
+  }
+
+  const poly = (document.getElementById('test-poly-mode') || {}).value || 'inside';
+  const h = _collectTestHazards();
+  const m = _collectTestMotion();
+  const kind = action === 'NEW' ? 'new' : 'update';
+  const proxTxt = poly === 'inside' ? 'true (0.0 mi)'
+                : (poly === 'near' ? 'false (~3.5 mi)'
+                : (poly === 'far' ? 'false (~15.4 mi)' : 'null (no polygon)'));
+  const bits = [
+    `<code>kind: "${kind}"</code>`,
+    `<code>is_test: 1</code>`,
+    `<code>eee: "${esc(eee)}"</code>`,
+    `<code>in_polygon: ${proxTxt}</code>`,
+  ];
+  if (h.pds || h.emergency || (action !== 'NEW' && h.tornado_detection === 'OBSERVED')) {
+    bits.push('<code>is_escalation: true</code>');
+  }
+  if (h.tornado_detection) bits.push(`<code>tornado_detection: "${esc(h.tornado_detection)}"</code>`);
+  if (h.tornado_damage_threat) bits.push(`<code>tornado_damage_threat: "${esc(h.tornado_damage_threat)}"</code>`);
+  if (h.thunderstorm_damage_threat) bits.push(`<code>thunderstorm_damage_threat: "${esc(h.thunderstorm_damage_threat)}"</code>`);
+  if (h.flash_flood_detection) bits.push(`<code>flash_flood_detection: "${esc(h.flash_flood_detection)}"</code>`);
+  if (h.flash_flood_damage_threat) bits.push(`<code>flash_flood_damage_threat: "${esc(h.flash_flood_damage_threat)}"</code>`);
+  if (h.snow_squall_impact) bits.push(`<code>snow_squall_impact: "${esc(h.snow_squall_impact)}"</code>`);
+  if (h.waterspout_detection) bits.push(`<code>waterspout_detection: "${esc(h.waterspout_detection)}"</code>`);
+  if (h.max_wind_mph) bits.push(`<code>max_wind_mph: ${h.max_wind_mph}</code>`);
+  if (h.max_hail_in) bits.push(`<code>max_hail_in: ${h.max_hail_in}</code>`);
+  if (h.pds) bits.push('<code>pds: true</code>');
+  if (h.emergency) bits.push('<code>emergency: true</code>');
+  if (m.toward_compass && m.toward_compass !== 'NONE') {
+    const tdeg = _COMPASS_DEG_MAP[m.toward_compass] ?? 68;
+    const fdeg = (tdeg + 180) % 360;
+    const kt = Math.max(1, Math.round(m.speed_mph / 1.15078));
+    bits.push(`<code>storm_motion: ${esc(m.toward_compass)} (${tdeg}&deg;) @ ${m.speed_mph} mph / ${kt} kt (from ${fdeg}&deg;)</code>`);
+  } else {
+    bits.push('<code>storm_motion: null</code>');
+  }
+  if ((document.getElementById('test-mqtt-active') || {}).checked) {
+    bits.push('<code>+ retained /active</code>');
+  }
+  const locWarn = !RADAR.home
+    ? '<br><em>Tip: Configure <code>LOCATION</code> (lat,lon) in Admin &rarr; General &amp; UI so live MQTT computes <code>in_polygon</code>.</em>'
+    : '';
+  box.innerHTML = `<strong>MQTT Payload Preview:</strong> ${bits.join(' &middot; ')}${locWarn}`;
 }
 
 function updateDryRunHint() {
   const dry = (document.getElementById('test-dryrun') || {}).checked;
   const hint = document.getElementById('test-mode-hint');
-  if (!hint) return;
-  if (dry) {
-    hint.className = 'auth-alert ok';
-    hint.innerHTML = 'Dry-run mode: renders on the dashboard &amp; map only — Apprise, Web Push, and MQTT stay silent.';
-  } else {
-    hint.className = 'auth-alert err';
-    hint.innerHTML = 'Live pipeline mode: fires real notifications (Apprise, Web Push, and MQTT) prefixed with <strong>[TEST]</strong>.';
+  if (hint) {
+    if (dry) {
+      hint.className = 'auth-alert ok';
+      hint.innerHTML = 'Dry-run mode: renders on the dashboard &amp; map only — Apprise, Web Push, and MQTT stay silent.';
+    } else {
+      hint.className = 'auth-alert err';
+      hint.innerHTML = 'Live pipeline mode: fires real notifications (Apprise, Web Push, and MQTT) prefixed with <strong>[TEST]</strong>. ' +
+                       '<em>(If a Node-RED Function checks <code>if (a.is_test) return null;</code>, allow <code>is_test === 1</code> while testing.)</em>';
+    }
   }
+  updateTestPreview();
 }
 
 function openTestModal() {
   const modal = document.getElementById('test-modal');
   if (!modal) return;
   _ensureTestSelect();
+  _setVal('test-action', 'NEW');
+  onTestActionChange();
   updateDryRunHint();
   modal.style.display = 'flex';
+}
+
+function openTestModalForUpdate(alertId) {
+  const modal = document.getElementById('test-modal');
+  if (!modal) return;
+  _ensureTestSelect();
+  const row = allAlerts.find(x => x.id === alertId);
+  _setVal('test-action', 'CON');
+  onTestActionChange(alertId);
+  if (row) {
+    const h = _parseJsonObj(row.hazards) || {};
+    const m = _parseJsonObj(row.storm_motion);
+    _setVal('test-tor-det', h.tornado_detection || '');
+    _setVal('test-tor-threat', h.tornado_damage_threat || '');
+    _setVal('test-svr-threat', h.thunderstorm_damage_threat || '');
+    _setVal('test-wind', h.max_wind_mph || '');
+    _setVal('test-hail', h.max_hail_in ? Number(h.max_hail_in).toFixed(2) : '');
+    _setVal('test-ff-det', h.flash_flood_detection || '');
+    _setVal('test-ff-threat', h.flash_flood_damage_threat || '');
+    _setVal('test-sq-impact', h.snow_squall_impact || '');
+    _setVal('test-ws-det', h.waterspout_detection || '');
+    _setChk('test-pds', !!h.pds);
+    _setChk('test-emerg', !!h.emergency);
+    _setChk('test-mqtt-active', !!row.mqtt_include_active);
+    if (m && m.toward_compass) {
+      _setVal('test-mot-dir', m.toward_compass);
+      _setVal('test-mot-spd', m.speed_mph || 35);
+    } else {
+      _setVal('test-mot-dir', 'NONE');
+    }
+    _setVal('test-poly-mode', row.geometry ? 'inside' : 'none');
+  }
+  updateDryRunHint();
+  modal.style.display = 'flex';
+}
+
+async function cancelTestAlert(btn) {
+  const id = btn.dataset.id;
+  btn.disabled = true;
+  try {
+    const r = await fetch(APP_BASE + '/api/test-alert', {
+      method: 'POST',
+      headers: _authHeaders(),
+      body: JSON.stringify({vtec_action: 'CAN', target_alert_id: id}),
+    });
+    if (r.status === 401) {
+      window.location.href = `${APP_BASE}/login?next=${encodeURIComponent(window.location.pathname)}`;
+      return;
+    }
+    if (!r.ok) {
+      btn.disabled = false;
+      let msg = 'Failed to cancel test alert.';
+      try { msg = (await r.json()).error || msg; } catch (_) {}
+      alert(msg);
+      return;
+    }
+  } catch (_) {
+    btn.disabled = false;
+    alert('Failed to cancel test alert.');
+  }
 }
 
 function closeTestModal() {
@@ -739,15 +1167,31 @@ async function submitTestAlert(e) {
   e.preventDefault();
   const submitBtn = document.getElementById('test-submit-btn');
   const headBtn = document.getElementById('test-btn');
+  const action = (document.getElementById('test-action') || {}).value || 'NEW';
+  const targetId = (document.getElementById('test-target-id') || {}).value || '';
+  if (action !== 'NEW' && !targetId) {
+    alert('No active test alert selected to update or cancel.');
+    return;
+  }
+  const polyMode = (document.getElementById('test-poly-mode') || {}).value || 'inside';
   const payload = {
+    vtec_action: action,
+    target_alert_id: action !== 'NEW' ? targetId : '',
     eee: (document.getElementById('test-eee') || {}).value || 'DMO',
     duration_mins: parseInt((document.getElementById('test-duration') || {}).value || '15', 10),
+    polygon_mode: polyMode,
+    include_polygon: polyMode !== 'none',
+    spotter_source: (document.getElementById('test-spotter') || {}).value || 'radar',
+    hazards: _collectTestHazards(),
+    storm_motion: _collectTestMotion(),
     headline: ((document.getElementById('test-headline') || {}).value || '').trim(),
     description: ((document.getElementById('test-desc') || {}).value || '').trim(),
-    include_polygon: !!(document.getElementById('test-polygon') || {}).checked,
+    instruction: ((document.getElementById('test-instr') || {}).value || '').trim(),
+    mqtt_include_active: !!(document.getElementById('test-mqtt-active') || {}).checked,
     dry_run: !!(document.getElementById('test-dryrun') || {}).checked,
   };
 
+  const origLabel = submitBtn ? submitBtn.textContent : 'Send Test Alert';
   if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Sending…'; }
   try {
     const r = await fetch(APP_BASE + '/api/test-alert', {
@@ -775,13 +1219,14 @@ async function submitTestAlert(e) {
     }
     closeTestModal();
     if (headBtn) {
-      headBtn.textContent = payload.dry_run ? 'Dry-run sent ✓' : 'Test sent ✓';
+      headBtn.textContent = action === 'CAN' ? 'Clear sent ✓'
+                          : (payload.dry_run ? 'Dry-run sent ✓' : 'Test sent ✓');
       setTimeout(() => { headBtn.textContent = 'Send test alert'; }, 3500);
     }
   } catch (_) {
     alert('Failed to send test alert.');
   } finally {
-    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Send Test Alert'; }
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = origLabel; }
   }
 }
 

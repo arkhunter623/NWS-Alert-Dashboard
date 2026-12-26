@@ -285,6 +285,17 @@ def test_admin_template_and_compile():
               'Integrations (MQTT)', 'Auth &amp; Users', 'Dismissed Alerts'
           )))
 
+    idx_html = env.get_template('index.html').render(
+        base='', boot=999, title='NWS Alert Dashboard', subtitle='Omaha, NE',
+        footer='', radio_enabled=False, radio_alive=False,
+        user={'id': 1, 'display_name': 'Nix', 'is_admin': True},
+        csrf_token='csrf-xyz', can_manage=True, needs_setup=False,
+        show_login_btn=False, default_theme='auto', app_config_json='{}',
+    )
+    check('index.html renders Test Alert & Smart-Home Simulator modal cleanly',
+          'Test Alert &amp; Smart-Home Simulator' in idx_html
+          and 'tor_observed_leo' in idx_html and 'test-tor-det' in idx_html)
+
 
 def _rel_luminance(hex_color: str) -> float:
     h = hex_color.strip().lstrip('#')
