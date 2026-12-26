@@ -54,6 +54,8 @@ const FIELD_GROUPS = {
      }},
     {key: 'LOCATION',           label: 'Home Coordinates (lat,lon)', hint: 'e.g. 42.48,-83.15 — used by autosetup & map home pin'},
     {key: 'SITE_TIMEZONE',      label: 'Local Timezone (IANA)', hint: 'e.g. America/Chicago — used for monthly RWT→RMT rollover; blank uses container TZ'},
+    {key: 'PUBLIC_BASE_URL',    label: 'Public Base URL (optional)', full: true,
+     hint: 'e.g. https://nwsalerts.example.com — used for full MQTT map_url/audio_url links & OIDC callback URL'},
     {key: 'DEDUP_WINDOW_SECS',  label: 'Cross-Source Dedup Window (s)', hint: 'Seconds within which radio/NWWS/API match heuristically'},
     {key: 'WEB_PUSH_ENABLED',  label: 'Enable Browser Web Push UI'},
     {key: 'PUSH_VAPID_EMAIL',  label: 'Web Push VAPID Contact Email'},
@@ -208,8 +210,6 @@ const FIELD_GROUPS = {
     {key: 'OIDC_GROUPS_CLAIM',      label: 'Groups Claim Name'},
     {key: 'OIDC_ADMIN_GROUP',       label: 'Required Admin Group (blank = all IdP-allowed users)'},
     {key: 'OIDC_ALLOW_VIEWERS',     label: 'Allow Non-Admin Group Users as Read-Only Viewers'},
-    {key: 'PUBLIC_BASE_URL',        label: 'Public Base URL Override (optional)', full: true,
-     hint: 'e.g. https://nwsalerts.example.com — overrides auto-detected callback host'},
   ],
 };
 

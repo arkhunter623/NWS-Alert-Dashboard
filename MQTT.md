@@ -38,7 +38,7 @@ All MQTT settings can be edited **live without restarting the container** under 
 | `MQTT_PUBLISH_CLEAR` | `true` | Publish end-of-alert `cancelled` / `expired` messages to `{MQTT_TOPIC}/clear`. |
 | `MQTT_PUBLISH_STATUS` | `true` | Publish retained heartbeat & source health to `{MQTT_TOPIC}/status`. |
 | `SITE_TIMEZONE` | *(blank → `TZ` → host local time)* | IANA timezone (e.g. `America/Chicago`) used to decide which calendar month an `RWT` belongs to for monthly `RMT` promotion. Lives under **Admin → General & UI**. |
-| `PUBLIC_BASE_URL` | *(blank)* | Optional external base URL (e.g. `https://nwsalerts.example.com`). When set, `map_url` and `audio_url` become full clickable/playable URLs; otherwise they emit relative paths (`/maps/...`, `/audio/...`). |
+| `PUBLIC_BASE_URL` | *(blank)* | Optional external base URL (e.g. `https://nwsalerts.example.com`). When set, `map_url` and `audio_url` become full clickable/playable URLs; otherwise they emit relative paths (`/maps/...`, `/audio/...`). Lives under **Admin → General & UI**. |
 
 ---
 

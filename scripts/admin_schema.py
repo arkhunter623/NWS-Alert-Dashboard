@@ -39,6 +39,7 @@ SCHEMA: dict[str, dict[str, Any]] = {
     'SITE_DEFAULT_THEME':  {'tab': 'general', 'type': 'enum',  'default': 'auto',
                             'choices': ('auto', 'dark', 'light', 'rose', 'sakura', 'ocean', 'high-contrast')},
     'SITE_TIMEZONE':       {'tab': 'general', 'type': 'str',   'default': ''},
+    'PUBLIC_BASE_URL':     {'tab': 'general', 'type': 'str',   'default': ''},
     'LOCATION':            {'tab': 'general', 'type': 'str',   'default': '', 'restart': 'container'},
     'DEDUP_WINDOW_SECS':   {'tab': 'general', 'type': 'int',   'default': 600, 'min': 30, 'max': 86400},
     'WEB_PUSH_ENABLED':    {'tab': 'general', 'type': 'bool',  'default': True},
@@ -170,7 +171,6 @@ SCHEMA: dict[str, dict[str, Any]] = {
     'OIDC_ADMIN_GROUP':          {'tab': 'auth', 'type': 'str',  'default': ''},
     'OIDC_ALLOW_VIEWERS':        {'tab': 'auth', 'type': 'bool', 'default': False},
     'OIDC_ALLOW_LOCAL_LOGIN':    {'tab': 'auth', 'type': 'bool', 'default': True},
-    'PUBLIC_BASE_URL':           {'tab': 'auth', 'type': 'str',  'default': ''},
 }
 
 
